@@ -8,6 +8,10 @@ A Windows tool that automatically **detects**, **backs up**, and **restores** PC
 - Emulator games
 - Syncing save files across **two or more PCs** (via Google Drive)
 
+<p align="center">
+  <img src="shots/backup.png" width="720" alt="PC Savegame Manager backing up Hollow Knight saves">
+</p>
+
 ---
 
 ## 🚀 Features
