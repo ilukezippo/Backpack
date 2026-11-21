@@ -3367,7 +3367,7 @@ AR.update({
     "Version {v}": "الإصدار {v}",
     "A free app to find, back up, restore and cloud-sync PC game saves and app data.":
         "تطبيق مجاني لنسخ ملفات حفظ الألعاب وبيانات التطبيقات احتياطيًا واستعادتها ومزامنتها سحابيًا.",
-    "Game & App Backup": "نسخ احتياطي للألعاب والتطبيقات",
+    "Game & App Backup": "نسخ الألعاب والتطبيقات",
     "By ilukezippo (BoYaqoub)  ·  Feedback: ": "بواسطة ilukezippo (BoYaqoub)  ·  الملاحظات: ",
     "GitHub Issues": "GitHub Issues", "More free apps by ilukezippo:  ": "المزيد من التطبيقات المجانية من ilukezippo:  ",
     "Check for updates": "التحقق من التحديثات", "More apps": "تطبيقات أخرى", "GitHub page": "صفحة GitHub",

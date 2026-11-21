@@ -52,7 +52,7 @@ jobs:
         run: |
           V="${TAG#v}"
           {
-            echo "**Back up, restore and sync your PC game saves.** Finds where each game keeps its saves using PCGamingWiki."
+            echo "**Backpack – Game & App Backup** (formerly PC Savegame Manager). Backs up the saves of 22,000+ PC games and the data of apps like Plex Media Server, and puts them back after you reinstall Windows."
             echo
             echo "**Download:** \`Backpack.exe\` below and run it. Nothing to install."
             echo "The app is not code-signed yet, so Windows may warn: if Edge holds the download, choose *… → Keep → Show more → Keep anyway*; if SmartScreen warns when you run it, choose *More info → Run anyway*."

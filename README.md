@@ -4,12 +4,12 @@
 
 <h1 align="center">Backpack</h1>
 
-<p align="center"><b>Game &amp; App Backup</b> (formerly Backpack)</p>
-
 <p align="center">
-  <b>Back up, restore and sync your PC game saves.</b><br>
-  Type a game's name (or scan your whole PC) and it finds where the saves are, using PCGamingWiki's save data for 22,000+ games. Back them up to a ZIP, put them back later, or keep them in sync between PCs with Google Drive, OneDrive or Dropbox.
+  <b>Pack up your game saves and app data. Unpack them anywhere.</b><br>
+  Backpack finds the saves of 22,000+ PC games and the data of apps like Plex Media Server, backs them up to ZIP files, and puts them back after you reinstall Windows or move to a new PC. It can also keep a game's saves in sync between PCs with Google Drive, OneDrive or Dropbox.
 </p>
+
+<p align="center"><sub>Formerly <b>PC Savegame Manager</b>. Free, portable, English and العربية.</sub></p>
 
 <p align="center">
   <a href="../../releases/latest"><img src="https://img.shields.io/github/downloads/ilukezippo/Backpack/total?label=downloads&color=2b8159" alt="Downloads"></a>
@@ -28,15 +28,17 @@
 </p>
 
 <p align="center">
+  <a href="https://ilukezippo.github.io/"><b>More apps</b></a> ·
   <a href="../../releases/latest">All downloads</a> ·
   <a href="#how-to-use">How to use</a> ·
-  <a href="CHANGELOG.md">What's new</a> ·
+  <a href="#back-up-apps">Apps</a> ·
   <a href="#sync-saves-between-pcs">Sync between PCs</a> ·
+  <a href="CHANGELOG.md">What's new</a> ·
   <a href="#build-from-source">Build</a>
 </p>
 
 <p align="center">
-  <img src="shots/backup.png" width="720" alt="Backpack backing up Hollow Knight saves">
+  <img src="shots/games.png" width="760" alt="Backpack finding the save files of Hollow Knight">
 </p>
 
 <p align="center"><sub>If Backpack saves you time, a ⭐ star on this page helps other people find it.</sub></p>
@@ -45,31 +47,48 @@
 
 ## Why
 
-Every PC game keeps its saves somewhere different: `Documents`, `Saved Games`, `AppData\Roaming`, `AppData\LocalLow`, a folder next to the game… Finding them before you reinstall Windows, move to a new PC or try a mod usually means a web search per game. Backpack does the search for you. It looks up where the game saves (from PCGamingWiki's data), checks which of those folders exist on your PC, and zips them up in one click. Or let it scan your PC and back up every game it finds at once.
+Every PC game keeps its saves somewhere different: `Documents`, `Saved Games`, `AppData\Roaming`, `AppData\LocalLow`, a folder next to the game… and apps like Plex hide their whole library database in `AppData`. Finding all of that before you reinstall Windows or move to a new PC usually means a web search per game.
 
-It works for Steam, Epic, GOG and other store games, games without a launcher, and emulators.
+Backpack does the search for you. It knows where 22,000+ games save (from PCGamingWiki's data), checks which of those folders exist on your PC, and zips them up in one click. Or let it scan your whole PC, tick what you want, and pack everything at once. Later, one click puts every file back where it came from.
+
+It works for Steam, Epic, GOG, Xbox and other store games, games without a launcher, and emulators.
 
 ## How to use
 
-**Back up**
+### Back up a game
 
-1. Open **Backup** and start typing a game's name. Pick it from the suggestions (abbreviations like `gta 5` or `rdr2` work too).
+1. Open **Games** and start typing a game's name. Pick it from the suggestions (abbreviations like `gta 5` or `rdr2` work too).
 2. Click **Find saves**. The save locations found on your PC are listed with their size (double-click one to open it). Missing one? Use **Add folder…** or **Add file…**.
 3. Choose a **Backup folder** if you don't want the default, then click **Back up**.
 
-**Back up everything**
+You get a ZIP named after the game and the time, like `Hollow Knight_20261121_183005.zip`. Back up as often as you like: older backups are never overwritten.
+
+### Back up every game at once
+
+<p align="center">
+  <img src="shots/scan.png" width="720" alt="Scan my PC: games found on this PC with checkboxes and their Steam Cloud status">
+</p>
+<p align="center"><sub>Scan my PC lists every game with saves on your PC. Tick the ones to back up; the Cloud saves column shows which are already protected by Steam Cloud.</sub></p>
 
 Click **Scan my PC**. The app checks every game it knows about and lists the ones with saves on your PC, all ticked. Each game shows whether its saves are already synced by Steam Cloud on this PC, which stores support cloud saves for it, or whether it has no cloud backup at all (so a local backup matters most). Untick any you don't want (or click **Untick Steam Cloud games**) and click **Back up**. Each game gets its own ZIP. Handy before reinstalling Windows.
 
-**Back up apps**
+### Back up apps
+
+<p align="center">
+  <img src="shots/apps.png" width="720" alt="The Apps page with Plex Media Server, qBittorrent and OBS Studio ticked">
+</p>
+<p align="center"><sub>The Apps page finds supported apps on your PC and shows exactly what gets backed up and what's left out.</sub></p>
 
 Open **Apps** to back up the settings and data of apps like **Plex Media Server**. Tick the apps and click **Back up**. For Plex that's the library database, metadata, settings and its registry settings, without the cache, codecs and logs (quit Plex first for a safe copy of its database). Use **Add custom app…** to back up the folders of any other app. App backups restore from the **Restore** page like game backups, registry settings included.
 
 Supported apps: Plex Media Server, Jellyfin, Emby, Sonarr, Radarr, Prowlarr, qBittorrent, OBS Studio, VS Code settings, Notepad++, Windows Terminal, PowerShell profiles, PuTTY, FileZilla, HandBrake, ShareX, Everything, 7-Zip and MSI Afterburner profiles.
 
-You get a ZIP named after the game and the time, like `Hollow Knight_20251212_183005.zip`. Back up as often as you like: older backups are never overwritten.
+### Restore
 
-**Restore**
+<p align="center">
+  <img src="shots/restore.png" width="720" alt="The Restore page listing game and app backups">
+</p>
+<p align="center"><sub>All your game and app backups in one list. Select one to see where its files go before restoring.</sub></p>
 
 1. Open **Restore**. Your backups are listed, newest first. Select one to see where its files go, or use **Browse ZIP…** for a backup stored somewhere else.
 2. Click **Restore**. Every file goes back to the folder it came from. If files are already there, the app asks first and backs up your current saves before replacing them, so you can always go back.
@@ -77,8 +96,9 @@ You get a ZIP named after the game and the time, like `Hollow Knight_20251212_18
 ## Sync saves between PCs
 
 <p align="center">
-  <img src="shots/google-drive.png" width="720" alt="The Sync with Google Drive tab">
+  <img src="shots/cloud-sync.png" width="720" alt="Cloud Sync linking Elden Ring saves to a Google Drive folder">
 </p>
+<p align="center"><sub>Link a game's save folder to a folder in Google Drive, OneDrive or Dropbox. The game keeps saving to the same place.</sub></p>
 
 **Cloud Sync** keeps a game's saves in sync across two or more PCs, through Google Drive, OneDrive, Dropbox or any folder that syncs:
 
@@ -89,6 +109,14 @@ You get a ZIP named after the game and the time, like `Hollow Knight_20251212_18
 The app copies your saves into the cloud folder (the newer file wins and nothing is deleted), keeps the original folder as `<folder>_backup`, and puts a link in its place that points into the cloud folder. The game keeps saving to the same path, and the cloud app uploads the changes. On your other PC, do the same with the same cloud folder: newer saves already in the cloud are never overwritten by older local ones. **Undo link** puts everything back.
 
 Use a separate cloud folder for each game, and never the root of your drive.
+
+## Light, dark and Arabic
+
+<p align="center">
+  <img src="shots/light.png" width="49%" alt="Backpack in the light theme">
+  <img src="shots/arabic.png" width="49%" alt="Backpack in Arabic with a right-to-left layout">
+</p>
+<p align="center"><sub>Switch between the light and dark themes, and between English and العربية, from the bottom of the sidebar. Arabic uses a right-to-left layout.</sub></p>
 
 ## Features
 
