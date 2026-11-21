@@ -1,19 +1,19 @@
-
----
-
-# 🟦 2. `CHANGELOG.md`
-
-```markdown
 # Changelog
 
-## v1.0 – Initial Release
-- Full UI in modern Windows style
-- Automatic + manual update checking
-- PCGamingWiki save-path detection
-- Game name autocomplete
-- Backup to ZIP with metadata
-- Restore to original save locations
-- Overwrite-all conflict resolution
-- Path click-to-open
-- Logo header + icon support
-- Multi-tab interface (Backup / Restore / About)
+## 1.2 — 2025-12-12
+
+- New app logo
+
+## 1.1 — 2025-11-27
+
+- **Sync with Google Drive** tab: keep a game's saves in sync across two or more PCs, with step-by-step instructions inside the app
+
+## 1.0 — 2025-11-13
+
+First release.
+
+- Finds a game's save locations using PCGamingWiki, with game-name suggestions as you type
+- Backs up saves to a timestamped ZIP that remembers where every file came from
+- Restores a backup to the original save locations, asking before overwriting
+- Double-click a detected path to open it
+- Checks for updates at startup, plus a manual check in About
