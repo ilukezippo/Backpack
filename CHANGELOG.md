@@ -2,6 +2,7 @@
 
 ## 1.3 — 2026-11-21
 
+- **New name: Backpack – Game & App Backup** (formerly PC Savegame Manager), since it now backs up apps too. The download is now `Backpack.exe`; your settings and backups carry over, and old backups still restore
 - **Fixed:** game suggestions stopped appearing. The app's requests to PCGamingWiki used Python's default identity, which commonly gets blocked, and the error was hidden. Suggestions now come from a game list stored on your PC: instant, and they work offline
 - Save locations for 22,000+ games from the Ludusavi manifest (PCGamingWiki's save data in one file), with PCGamingWiki itself as a fallback
 - Finds saves inside game install folders (Steam, Epic, GOG and Xbox libraries), in Steam `userdata`, and in Documents moved to OneDrive
@@ -20,7 +21,7 @@
 - **Add folder / Add file** for saves the app didn't find, and **Remove** to leave one out
 - **Cloud Sync** works with Google Drive, OneDrive or Dropbox, no longer needs administrator rights, never overwrites newer cloud saves with older ones, puts your folder back if linking fails, and has **Undo link**
 - Errors (like no internet) are now shown instead of failing silently
-- Settings moved to `%LOCALAPPDATA%\PC Savegame Manager` (your backup folder setting is carried over)
+- Settings moved to `%LOCALAPPDATA%\Backpack` (your backup folder setting is carried over)
 
 ## 1.2 — 2025-12-12
 

@@ -1,8 +1,10 @@
 <p align="center">
-  <img src="assets/pc-savegame-manager.png" width="96" alt="PC Savegame Manager icon">
+  <img src="assets/backpack.png" width="96" alt="Backpack icon">
 </p>
 
-<h1 align="center">PC Savegame Manager</h1>
+<h1 align="center">Backpack</h1>
+
+<p align="center"><b>Game &amp; App Backup</b> (formerly Backpack)</p>
 
 <p align="center">
   <b>Back up, restore and sync your PC game saves.</b><br>
@@ -18,7 +20,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/ilukezippo/PC_Savegame_Manager/releases/latest/download/PC_Savegame_Manager.exe"><img src="assets/download-button.svg" width="340" alt="Download PC Savegame Manager for Windows"></a>
+  <a href="https://github.com/ilukezippo/PC_Savegame_Manager/releases/latest/download/Backpack.exe"><img src="assets/download-button.svg" width="340" alt="Download Backpack for Windows"></a>
 </p>
 
 <p align="center">
@@ -34,16 +36,16 @@
 </p>
 
 <p align="center">
-  <img src="shots/backup.png" width="720" alt="PC Savegame Manager backing up Hollow Knight saves">
+  <img src="shots/backup.png" width="720" alt="Backpack backing up Hollow Knight saves">
 </p>
 
-<p align="center"><sub>If PC Savegame Manager saves you time, a ⭐ star on this page helps other people find it.</sub></p>
+<p align="center"><sub>If Backpack saves you time, a ⭐ star on this page helps other people find it.</sub></p>
 
 ---
 
 ## Why
 
-Every PC game keeps its saves somewhere different: `Documents`, `Saved Games`, `AppData\Roaming`, `AppData\LocalLow`, a folder next to the game… Finding them before you reinstall Windows, move to a new PC or try a mod usually means a web search per game. PC Savegame Manager does the search for you. It looks up where the game saves (from PCGamingWiki's data), checks which of those folders exist on your PC, and zips them up in one click. Or let it scan your PC and back up every game it finds at once.
+Every PC game keeps its saves somewhere different: `Documents`, `Saved Games`, `AppData\Roaming`, `AppData\LocalLow`, a folder next to the game… Finding them before you reinstall Windows, move to a new PC or try a mod usually means a web search per game. Backpack does the search for you. It looks up where the game saves (from PCGamingWiki's data), checks which of those folders exist on your PC, and zips them up in one click. Or let it scan your PC and back up every game it finds at once.
 
 It works for Steam, Epic, GOG and other store games, games without a launcher, and emulators.
 
@@ -105,7 +107,7 @@ Use a separate cloud folder for each game, and never the root of your drive.
 
 ## Install
 
-1. **[Download PC_Savegame_Manager.exe](https://github.com/ilukezippo/PC_Savegame_Manager/releases/latest/download/PC_Savegame_Manager.exe)** (the latest version), or pick a file on the [Releases](../../releases/latest) page.
+1. **[Download Backpack.exe](https://github.com/ilukezippo/PC_Savegame_Manager/releases/latest/download/Backpack.exe)** (the latest version), or pick a file on the [Releases](../../releases/latest) page.
 2. Run it. It's portable: nothing is installed.
 
 > The app is not code-signed yet, so Windows may warn about it:
@@ -123,15 +125,15 @@ You need Python 3.9 or newer. The app only uses the Python standard library.
 git clone https://github.com/ilukezippo/PC_Savegame_Manager.git
 cd PC_Savegame_Manager
 run.bat      :: starts the app
-build.bat    :: builds dist\PC_Savegame_Manager.exe
+build.bat    :: builds dist\Backpack.exe
 ```
 
-Every push to `main` builds the app with GitHub Actions. To publish a release, set `APP_VERSION` in `PC_Savegame_Manager.py`, add the version to [CHANGELOG.md](CHANGELOG.md), and push a tag like `v1.3`: the workflow builds `PC_Savegame_Manager.exe` and publishes it with that version's changelog. The Download buttons on this page always point at the latest release.
+Every push to `main` builds the app with GitHub Actions. To publish a release, set `APP_VERSION` in `Backpack.py`, add the version to [CHANGELOG.md](CHANGELOG.md), and push a tag like `v1.3`: the workflow builds `PC_Savegame_Manager.exe` and publishes it with that version's changelog. The Download buttons on this page always point at the latest release.
 
 ### Project layout
 
 ```
-PC_Savegame_Manager.py   the whole app (Tkinter)
+Backpack.py              the whole app (Tkinter)
 logo.png, logo.ico       app logo and icon
 assets/, shots/          pictures for this page
 ```
@@ -143,7 +145,7 @@ assets/, shots/          pictures for this page
 - Each backup ZIP has a small `__pcsm_paths.json` file inside that records where every file came from, so a restore can put them back. Backups from older versions still restore.
 - App backups also export the app's registry keys (`reg export`) into the ZIP, and a restore imports them back.
 - Cloud sync uses a Windows directory junction (`mklink /J`).
-- Settings and the game list are kept in `%LOCALAPPDATA%\PC Savegame Manager`. See the [privacy policy](PRIVACY.md).
+- Settings and the game list are kept in `%LOCALAPPDATA%\Backpack`. See the [privacy policy](PRIVACY.md).
 
 ## Known limits
 

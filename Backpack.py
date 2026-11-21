@@ -1,6 +1,6 @@
 """
-PC Savegame Manager
-Find, back up, restore and cloud-sync PC game saves.
+Backpack – Game & App Backup
+Find, back up, restore and cloud-sync PC game saves and app data.
 
 Save locations come from the Ludusavi manifest (built from PCGamingWiki and
 hosted on GitHub), with a live PCGamingWiki lookup as a fallback.
@@ -37,9 +37,10 @@ from tkinter import filedialog as _filedialog, messagebox as _messagebox, simple
 # -----------------------------------------------------------------------------
 # App metadata
 # -----------------------------------------------------------------------------
-APP_NAME = "PC Savegame Manager"
+APP_NAME = "Backpack"
+APP_TAGLINE = "Game & App Backup"
 APP_VERSION = "v1.3"
-APP_TITLE = f"{APP_NAME} {APP_VERSION}"
+APP_TITLE = f"{APP_NAME} – {APP_TAGLINE}"
 DATE_APP = "2026/11/21"
 
 GITHUB_REPO_URL = "https://github.com/ilukezippo/PC_Savegame_Manager"
@@ -56,7 +57,7 @@ INDEX_FORMAT = 2   # 2: adds cloud-save stores ("c") and Steam app id ("s")
 
 # A real User-Agent. Requests with Python's default "Python-urllib/x.y"
 # are commonly rejected (HTTP 403), which is what broke the suggestions.
-USER_AGENT = f"PC-Savegame-Manager/{APP_VERSION.lstrip('v')} (+{GITHUB_REPO_URL})"
+USER_AGENT = f"Backpack-Backup/{APP_VERSION.lstrip('v')} (+{GITHUB_REPO_URL})"
 
 IS_WINDOWS = os.name == "nt"
 
@@ -120,7 +121,13 @@ def px(n):
 # -----------------------------------------------------------------------------
 def _data_dir():
     base = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), ".local", "share")
-    d = os.path.join(base, "PC Savegame Manager")
+    d = os.path.join(base, "Backpack")
+    old = os.path.join(base, "PC Savegame Manager")   # name before v1.3
+    if not os.path.isdir(d) and os.path.isdir(old):
+        try:
+            shutil.copytree(old, d)
+        except Exception:
+            pass
     os.makedirs(d, exist_ok=True)
     return d
 
@@ -1028,7 +1035,7 @@ def read_backup_meta(zip_path):
         try:
             return json.loads(z.read(META_NAME).decode("utf-8"))
         except KeyError:
-            raise RuntimeError("This ZIP wasn't made by PC Savegame Manager (no save-location data inside).")
+            raise RuntimeError("This ZIP wasn't made by Backpack or PC Savegame Manager (no save-location data inside).")
 
 
 def plan_restore(zip_path):
@@ -1968,8 +1975,8 @@ class App(tk.Tk):
             pass
         tb = tk.Frame(brand, bg=C["side"])
         tb.pack(side=LEFT)
-        tk.Label(tb, text=T("PC Savegame"), bg=C["side"], fg=C["text"], font=self.F(12, "bold")).pack(anchor=W)
-        tk.Label(tb, text=T("Manager"), bg=C["side"], fg=C["muted"], font=self.F(10)).pack(anchor=W)
+        tk.Label(tb, text=APP_NAME, bg=C["side"], fg=C["text"], font=self.F(14, "bold")).pack(anchor=W)
+        tk.Label(tb, text=T(APP_TAGLINE), bg=C["side"], fg=C["muted"], font=self.F(9), wraplength=px(140), justify=JUST).pack(anchor=W)
 
         self.nav = {}
         for key, label in (("backup", "Games"), ("apps", "Apps"), ("restore", "Restore"),
@@ -2975,9 +2982,9 @@ class App(tk.Tk):
             pass
         t = tk.Frame(top, bg=C["card"])
         t.pack(side=LEFT, fill="x", expand=True)
-        tk.Label(t, text=APP_NAME, bg=C["card"], fg=C["text"], font=self.F(16, "bold")).pack(anchor=W)
-        tk.Label(t, text=T("A free app to find, back up, restore and cloud-sync PC game saves."),
-                 bg=C["card"], fg=C["muted"], font=self.F(10)).pack(anchor=W, pady=(2, 8))
+        tk.Label(t, text=f"{APP_NAME}  ·  {T(APP_TAGLINE)}", bg=C["card"], fg=C["text"], font=self.F(16, "bold")).pack(anchor=W)
+        tk.Label(t, text=T("A free app to find, back up, restore and cloud-sync PC game saves and app data."),
+                 bg=C["card"], fg=C["muted"], font=self.F(10), wraplength=px(620), justify=JUST).pack(anchor=W, pady=(2, 8))
         r = tk.Frame(t, bg=C["card"])
         r.pack(anchor=W)
         tk.Label(r, text=T("By ilukezippo (BoYaqoub)  ·  Feedback: "), bg=C["card"], fg=C["text"],
@@ -3358,8 +3365,9 @@ AR.update({
 
     # about
     "Version {v}": "الإصدار {v}",
-    "A free app to find, back up, restore and cloud-sync PC game saves.":
-        "تطبيق مجاني للعثور على ملفات حفظ ألعاب الكمبيوتر ونسخها احتياطيًا واستعادتها ومزامنتها سحابيًا.",
+    "A free app to find, back up, restore and cloud-sync PC game saves and app data.":
+        "تطبيق مجاني لنسخ ملفات حفظ الألعاب وبيانات التطبيقات احتياطيًا واستعادتها ومزامنتها سحابيًا.",
+    "Game & App Backup": "نسخ احتياطي للألعاب والتطبيقات",
     "By ilukezippo (BoYaqoub)  ·  Feedback: ": "بواسطة ilukezippo (BoYaqoub)  ·  الملاحظات: ",
     "GitHub Issues": "GitHub Issues", "More free apps by ilukezippo:  ": "المزيد من التطبيقات المجانية من ilukezippo:  ",
     "Check for updates": "التحقق من التحديثات", "More apps": "تطبيقات أخرى", "GitHub page": "صفحة GitHub",

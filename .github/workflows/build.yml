@@ -1,4 +1,4 @@
-name: Build PC Savegame Manager
+name: Build Backpack
 
 on:
   push:
@@ -35,14 +35,14 @@ jobs:
             --icon="logo.ico" `
             --add-data "logo.png;." `
             --add-data "logo.ico;." `
-            --name "PC_Savegame_Manager" `
-            "PC_Savegame_Manager.py"
+            --name "Backpack" `
+            "Backpack.py"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: PC_Savegame_Manager
-          path: dist/PC_Savegame_Manager.exe
+          name: Backpack
+          path: dist/Backpack.exe
 
       - name: Release notes (from CHANGELOG.md)
         if: startsWith(github.ref, 'refs/tags/')
@@ -54,7 +54,7 @@ jobs:
           {
             echo "**Back up, restore and sync your PC game saves.** Finds where each game keeps its saves using PCGamingWiki."
             echo
-            echo "**Download:** \`PC_Savegame_Manager.exe\` below and run it. Nothing to install."
+            echo "**Download:** \`Backpack.exe\` below and run it. Nothing to install."
             echo "The app is not code-signed yet, so Windows may warn: if Edge holds the download, choose *… → Keep → Show more → Keep anyway*; if SmartScreen warns when you run it, choose *More info → Run anyway*."
             echo
             echo "Requires Windows 10 or 11."
@@ -68,6 +68,6 @@ jobs:
         uses: softprops/action-gh-release@v2
         if: startsWith(github.ref, 'refs/tags/')
         with:
-          files: dist/PC_Savegame_Manager.exe
+          files: dist/Backpack.exe
           make_latest: true
           body_path: release_notes.md
