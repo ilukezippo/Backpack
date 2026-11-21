@@ -9,6 +9,10 @@
 - **Apps** page: back up the settings and data of apps like Plex Media Server (library database, metadata and its registry settings), Jellyfin, Emby, Sonarr, Radarr, Prowlarr, qBittorrent, OBS Studio, VS Code, Notepad++, Windows Terminal, PuTTY, FileZilla, HandBrake, ShareX and more. Caches and logs are left out. Add any other app with **Add custom app…**
 - Backups show live progress, and already-compressed files (images, videos, archives) are stored as-is so big backups are faster
 - **About** links to more free apps at ilukezippo.github.io
+- **Progress percentage** with a progress bar for backups, restores, scans and the game-list download
+- **Light and dark themes**, switchable from the sidebar
+- **Arabic language** (العربية) with a right-to-left layout, switchable from the sidebar
+- Segoe UI Bold throughout, and a new green app icon
 - Suggestions understand abbreviations like `gta 5` and `rdr2`
 - New modern dark design with a sidebar, sharp on high-DPI screens, with a dark title bar on Windows 11
 - **Restore** lists your backups, shows where each one restores to, and backs up your current saves before overwriting anything

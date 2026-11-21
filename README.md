@@ -97,7 +97,9 @@ Use a separate cloud folder for each game, and never the root of your drive.
 - **Timestamped ZIP backups**, with several save folders or single save files per game
 - **Restore list** of all your backups, with a safety backup before anything is overwritten
 - **Cloud sync** across PCs with Google Drive, OneDrive or Dropbox, with undo
-- **Modern dark interface**, sharp on high-DPI screens
+- **Modern interface** with light and dark themes, sharp on high-DPI screens
+- **English and Arabic** (العربية), with a right-to-left layout in Arabic
+- **Live progress** with a percentage for backups, restores and scans
 - **Updates:** checks this GitHub page for a new version at startup, or from **About**
 - **Portable:** a single .exe
 

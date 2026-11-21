@@ -31,7 +31,8 @@ from html.parser import HTMLParser
 
 import tkinter as tk
 import tkinter.font as tkfont
-from tkinter import ttk, filedialog, messagebox, simpledialog
+from tkinter import ttk
+from tkinter import filedialog as _filedialog, messagebox as _messagebox, simpledialog as _simpledialog
 
 # -----------------------------------------------------------------------------
 # App metadata
@@ -58,6 +59,55 @@ INDEX_FORMAT = 1
 USER_AGENT = f"PC-Savegame-Manager/{APP_VERSION.lstrip('v')} (+{GITHUB_REPO_URL})"
 
 IS_WINDOWS = os.name == "nt"
+
+# -----------------------------------------------------------------------------
+# Language (English / Arabic) and layout direction
+# -----------------------------------------------------------------------------
+LANG = "en"
+RTL = False
+LEFT, RIGHT, W, E, JUST = "left", "right", "w", "e", "left"
+AR = {}   # English text -> Arabic, filled in at the end of this file
+
+
+def set_language(lang):
+    global LANG, RTL, LEFT, RIGHT, W, E, JUST
+    LANG = "ar" if lang == "ar" else "en"
+    RTL = LANG == "ar"
+    LEFT, RIGHT = ("right", "left") if RTL else ("left", "right")
+    W, E = ("e", "w") if RTL else ("w", "e")
+    JUST = "right" if RTL else "left"
+
+
+def T(text, **kw):
+    """Translate an English UI string (a template when keyword values are given)."""
+    if text is None:
+        return text
+    if LANG == "ar":
+        text = AR.get(text, text)
+    return text.format(**kw) if kw else text
+
+
+class _Wrapped:
+    """messagebox / filedialog / simpledialog with translated titles and messages."""
+
+    def __init__(self, mod):
+        self._mod = mod
+
+    def __getattr__(self, name):
+        fn = getattr(self._mod, name)
+
+        def call(*args, **kw):
+            args = [T(a) if isinstance(a, str) else a for a in args]
+            for k in ("title", "message", "prompt"):
+                if isinstance(kw.get(k), str):
+                    kw[k] = T(kw[k])
+            return fn(*args, **kw)
+        return call
+
+
+messagebox = _Wrapped(_messagebox)
+filedialog = _Wrapped(_filedialog)
+simpledialog = _Wrapped(_simpledialog)
 SCALE = 1.0   # UI scale for high-DPI screens, set when the window is created
 
 
@@ -843,6 +893,21 @@ def junction_target(p):
 META_NAME = "__pcsm_paths.json"
 
 
+class Throttle:
+    """Calls fn(pct, *extra) at most ~8 times a second (always when forced)."""
+
+    def __init__(self, fn, interval=0.12):
+        self.fn, self.interval, self.last = fn, interval, 0.0
+
+    def __call__(self, pct, *extra, force=False):
+        if not self.fn:
+            return
+        now = datetime.datetime.now().timestamp()
+        if force or now - self.last >= self.interval:
+            self.last = now
+            self.fn(min(100.0, max(0.0, pct)), *extra)
+
+
 # Already-compressed formats are stored as-is: much faster, same size
 _STORE_EXT = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".zip", ".7z", ".rar", ".gz", ".mp4", ".mkv",
               ".mp3", ".m4a", ".ogg", ".bundle", ".dds", ".pak"}
@@ -862,33 +927,42 @@ def make_backup(game_name, paths, backup_root, log, tag="", registry=(), kind="g
 
     records, regs, count, skipped, size = [], [], 0, 0, 0
 
-    def add(z, fpath, arc):
-        nonlocal count, skipped, size
+    # 1. List everything first, so progress can be shown as a percentage
+    plan = []
+    for idx, item in enumerate(paths):
+        base = os.path.normpath(item["path"] if isinstance(item, dict) else item)
+        exclude = list(item.get("exclude", [])) if isinstance(item, dict) else []
+        if os.path.isdir(base):
+            rec = {"index": idx, "type": "dir", "base": base}
+            if exclude:
+                rec["exclude"] = exclude
+            records.append(rec)
+            plan.extend((fpath, f"{idx}/{rel}") for fpath, rel in walk_files(base, exclude))
+        elif os.path.isfile(base):
+            records.append({"index": idx, "type": "file", "base": base})
+            plan.append((base, f"{idx}/{os.path.basename(base)}"))
+    sizes = []
+    for fpath, _arc in plan:
         try:
-            ctype = zipfile.ZIP_STORED if os.path.splitext(fpath)[1].lower() in _STORE_EXT else zipfile.ZIP_DEFLATED
-            z.write(fpath, arc, compress_type=ctype)
-            count += 1
-            size += os.path.getsize(fpath)
-            if progress and count % 200 == 0:
-                progress(count, size)
-        except Exception as e:
-            skipped += 1
-            log(f"Skipped {fpath}: {e}")
+            sizes.append(os.path.getsize(fpath))
+        except OSError:
+            sizes.append(0)
+    total = sum(sizes) or 1
+    reporter = Throttle(progress)
 
+    # 2. Write the ZIP
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as z:
-        for idx, item in enumerate(paths):
-            base = os.path.normpath(item["path"] if isinstance(item, dict) else item)
-            exclude = list(item.get("exclude", [])) if isinstance(item, dict) else []
-            if os.path.isdir(base):
-                rec = {"index": idx, "type": "dir", "base": base}
-                if exclude:
-                    rec["exclude"] = exclude
-                records.append(rec)
-                for fpath, rel in walk_files(base, exclude):
-                    add(z, fpath, f"{idx}/{rel}")
-            elif os.path.isfile(base):
-                records.append({"index": idx, "type": "file", "base": base})
-                add(z, base, f"{idx}/{os.path.basename(base)}")
+        for (fpath, arc), fsize in zip(plan, sizes):
+            try:
+                ctype = zipfile.ZIP_STORED if os.path.splitext(fpath)[1].lower() in _STORE_EXT \
+                    else zipfile.ZIP_DEFLATED
+                z.write(fpath, arc, compress_type=ctype)
+                count += 1
+            except Exception as e:
+                skipped += 1
+                log(f"Skipped {fpath}: {e}")
+            size += fsize
+            reporter(size * 100 / total, count, size)
         for i, key in enumerate(registry or ()):
             data = reg_export(key)
             if data is None:
@@ -902,6 +976,7 @@ def make_backup(game_name, paths, backup_root, log, tag="", registry=(), kind="g
             "created": datetime.datetime.now().isoformat(timespec="seconds"), "app": APP_TITLE, "files": count,
         }
         z.writestr(META_NAME, json.dumps(meta, ensure_ascii=False, indent=2))
+    reporter(100, count, size, force=True)
     log(f"Backup complete: {count:,} file(s), {human_size(size)}" + (f", {skipped} skipped" if skipped else "") + ".")
     return zip_path, count
 
@@ -947,8 +1022,11 @@ def plan_restore(zip_path):
     return meta, items, existing
 
 
-def do_restore(zip_path, items, meta=None, log=None):
+def do_restore(zip_path, items, meta=None, log=None, progress=None):
     count = 0
+    total = sum(zi.file_size for zi, _d in items) or 1
+    done = 0
+    reporter = Throttle(progress)
     with zipfile.ZipFile(zip_path, "r") as z:
         for reg in (meta or {}).get("registry", []):
             try:
@@ -968,6 +1046,8 @@ def do_restore(zip_path, items, meta=None, log=None):
             except Exception:
                 pass
             count += 1
+            done += zi.file_size
+            reporter(done * 100 / total, count)
     return count
 
 
@@ -1240,17 +1320,36 @@ def unlink_from_cloud(save_path, log):
 # -----------------------------------------------------------------------------
 # Look & feel
 # -----------------------------------------------------------------------------
-C = {
+DARK = {
+    "mode": "dark",
     "bg": "#15161a", "side": "#0f1013", "card": "#1d1e24", "card2": "#25262e", "field": "#121317",
     "border": "#2c2d36", "text": "#ebebee", "muted": "#9a9ba5", "faint": "#6c6d77",
-    "accent": "#2b8159", "accent_hi": "#34996b", "accent_lo": "#1d4a37", "sel": "#1f4b39",
+    "accent": "#2b8159", "accent_hi": "#34996b", "accent_lo": "#1d4a37", "accent_press": "#236b4a",
+    "accent_dis_fg": "#8fb5a3", "sel": "#1f4b39", "sel_fg": "#ffffff", "odd": "#17181d",
+    "hover": "#30313b", "nav_sel": "#1c1d23", "nav_hover": "#16171c",
     "danger": "#d0584f", "warn": "#d9a441", "link": "#5fb98e",
 }
+LIGHT = {
+    "mode": "light",
+    "bg": "#f3f4f6", "side": "#e8eaee", "card": "#ffffff", "card2": "#eceef2", "field": "#ffffff",
+    "border": "#d8dbe1", "text": "#1a1b1f", "muted": "#5b5f6b", "faint": "#9599a3",
+    "accent": "#2b8159", "accent_hi": "#34996b", "accent_lo": "#9fcdb6", "accent_press": "#236b4a",
+    "accent_dis_fg": "#eef7f2", "sel": "#cfe9dc", "sel_fg": "#10291d", "odd": "#f7f8fa",
+    "hover": "#e1e4e9", "nav_sel": "#ffffff", "nav_hover": "#f1f2f5",
+    "danger": "#c2433a", "warn": "#a66f00", "link": "#1f7a50",
+}
+C = dict(DARK)
+
+
+def set_theme(name):
+    C.clear()
+    C.update(LIGHT if name == "light" else DARK)
+    _CHECK_IMGS.clear()
 
 
 def pick_font_family(root):
     fams = set(tkfont.families(root))
-    for f in ("Segoe UI Variable Text", "Segoe UI", "Inter", "Noto Sans", "DejaVu Sans"):
+    for f in ("Segoe UI", "Inter", "Noto Sans", "DejaVu Sans"):
         if f in fams:
             return f
     return "TkDefaultFont"
@@ -1286,7 +1385,7 @@ def dark_title_bar(win):
         import ctypes
         win.update_idletasks()
         hwnd = ctypes.windll.user32.GetParent(win.winfo_id())
-        val = ctypes.c_int(1)
+        val = ctypes.c_int(1 if C.get("mode") == "dark" else 0)
         for attr in (20, 19):
             if ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(val), ctypes.sizeof(val)) == 0:
                 break
@@ -1303,15 +1402,16 @@ def apply_theme(root, fam):
     st = ttk.Style(root)
     st.theme_use("clam")
 
-    def F(size=10, w="normal"):
-        return (fam, size, w)
+    def F(size=10, w="bold"):
+        # The whole app uses Segoe UI Bold; "underline" adds an underline to it
+        return (fam, size, "bold underline" if "underline" in w else "bold")
 
     line = tkfont.Font(root, font=F(10)).metrics("linespace")
 
     st.configure(".", background=C["bg"], foreground=C["text"], fieldbackground=C["field"],
                  bordercolor=C["border"], lightcolor=C["border"], darkcolor=C["border"],
                  troughcolor=C["card2"], focuscolor=C["accent"], font=F(10),
-                 selectbackground=C["sel"], selectforeground="white", insertcolor=C["text"])
+                 selectbackground=C["sel"], selectforeground=C["sel_fg"], insertcolor=C["text"])
     st.configure("TFrame", background=C["bg"])
     st.configure("Card.TFrame", background=C["card"])
     st.configure("TLabel", background=C["bg"], foreground=C["text"])
@@ -1325,17 +1425,17 @@ def apply_theme(root, fam):
     st.configure("TButton", background=C["card2"], foreground=C["text"], bordercolor=C["border"],
                  lightcolor=C["card2"], darkcolor=C["card2"], padding=(14, 7), relief="flat", font=F(10))
     st.map("TButton",
-           background=[("disabled", C["card"]), ("pressed", C["border"]), ("active", "#30313b")],
-           lightcolor=[("active", "#30313b")], darkcolor=[("active", "#30313b")],
+           background=[("disabled", C["card"]), ("pressed", C["border"]), ("active", C["hover"])],
+           lightcolor=[("active", C["hover"])], darkcolor=[("active", C["hover"])],
            foreground=[("disabled", C["faint"])])
     st.configure("Accent.TButton", background=C["accent"], foreground="white", bordercolor=C["accent"],
                  lightcolor=C["accent"], darkcolor=C["accent"], font=F(10, "bold"))
     st.map("Accent.TButton",
-           background=[("disabled", C["accent_lo"]), ("pressed", "#236b4a"), ("active", C["accent_hi"])],
+           background=[("disabled", C["accent_lo"]), ("pressed", C["accent_press"]), ("active", C["accent_hi"])],
            lightcolor=[("disabled", C["accent_lo"]), ("active", C["accent_hi"])],
            darkcolor=[("disabled", C["accent_lo"]), ("active", C["accent_hi"])],
            bordercolor=[("disabled", C["accent_lo"]), ("active", C["accent_hi"])],
-           foreground=[("disabled", "#8fb5a3")])
+           foreground=[("disabled", C["accent_dis_fg"])])
 
     st.configure("TEntry", fieldbackground=C["field"], foreground=C["text"], bordercolor=C["border"],
                  lightcolor=C["field"], darkcolor=C["field"], padding=(10, 7), insertcolor=C["text"])
@@ -1345,7 +1445,7 @@ def apply_theme(root, fam):
 
     st.configure("Treeview", background=C["field"], fieldbackground=C["field"], foreground=C["text"],
                  rowheight=line + 14, borderwidth=0, relief="flat")
-    st.map("Treeview", background=[("selected", C["sel"])], foreground=[("selected", "white")])
+    st.map("Treeview", background=[("selected", C["sel"])], foreground=[("selected", C["sel_fg"])])
     st.configure("Treeview.Heading", background=C["card2"], foreground=C["muted"], relief="flat",
                  borderwidth=0, padding=(8, 6), font=F(9, "bold"))
     st.map("Treeview.Heading", background=[("active", C["border"])])
@@ -1371,14 +1471,14 @@ def card(parent, title=None, subtitle=None, padding=16):
     inner = ttk.Frame(outer, style="Card.TFrame", padding=padding)
     inner.pack(fill="both", expand=True)
     if title:
-        ttk.Label(inner, text=title, style="CardTitle.TLabel").pack(anchor="w")
+        ttk.Label(inner, text=T(title), style="CardTitle.TLabel").pack(anchor=W)
     if subtitle:
-        ttk.Label(inner, text=subtitle, style="CardMuted.TLabel").pack(anchor="w", pady=(2, 0))
+        ttk.Label(inner, text=T(subtitle), style="CardMuted.TLabel").pack(anchor=W, pady=(2, 0))
     return outer, inner
 
 
 def link_label(parent, text, url_or_cmd, bg, font):
-    lbl = tk.Label(parent, text=text, fg=C["link"], bg=bg, cursor="hand2", font=font)
+    lbl = tk.Label(parent, text=T(text), fg=C["link"], bg=bg, cursor="hand2", font=font)
     cmd = url_or_cmd if callable(url_or_cmd) else (lambda: webbrowser.open(url_or_cmd))
     lbl.bind("<Button-1>", lambda e: cmd())
     lbl.bind("<Enter>", lambda e: lbl.config(fg=C["accent_hi"]))
@@ -1393,13 +1493,17 @@ def make_tree(parent, columns, height=8, selectmode="extended", check=False):
     if check:
         tree.column("#0", width=px(44), minwidth=px(44), stretch=False, anchor="center")
     for cid, title, width, stretch, anchor in columns:
-        tree.heading(cid, text=title, anchor=anchor)
+        if RTL:
+            anchor = {"w": "e", "e": "w"}.get(anchor, anchor)
+        tree.heading(cid, text=T(title), anchor=anchor)
         tree.column(cid, width=px(width), stretch=stretch, anchor=anchor)
+    if RTL:   # mirror the column order for Arabic
+        tree.configure(displaycolumns=[c[0] for c in reversed(columns)])
     sb = ttk.Scrollbar(wrap, orient="vertical", command=tree.yview)
     tree.configure(yscrollcommand=sb.set)
-    sb.pack(side="right", fill="y")
-    tree.pack(side="left", fill="both", expand=True)
-    tree.tag_configure("odd", background="#17181d")
+    sb.pack(side=RIGHT, fill="y")
+    tree.pack(side=LEFT, fill="both", expand=True)
+    tree.tag_configure("odd", background=C["odd"])
     return wrap, tree
 
 
@@ -1651,6 +1755,9 @@ class App(tk.Tk):
         global SCALE
         SCALE = max(1.0, self.winfo_fpixels("1i") / 96.0) if IS_WINDOWS else 1.0
         self.title(APP_TITLE)
+        self.settings = Settings()
+        set_theme(self.settings.get("theme", "dark"))
+        set_language(self.settings.get("lang", "en"))
         self.configure(bg=C["bg"])
         try:
             ico = resource_path("logo.ico")
@@ -1666,7 +1773,6 @@ class App(tk.Tk):
         self.icon_fam = pick_icon_family(self)
         self.F = apply_theme(self, self.fam)
 
-        self.settings = Settings()
         self.backup_dir = tk.StringVar(value=self.settings.get("backup_dir", DEFAULT_BACKUP_DIR))
         self.index = None
         self.index_error = ""
@@ -1715,14 +1821,33 @@ class App(tk.Tk):
             self.log_text.config(state="disabled")
         self.after(100, self._drain_log)
 
+    def set_progress(self, pct):
+        """Show an exact percentage in the status bar (UI thread only)."""
+        if not self.busy:
+            return
+        if str(self.progress.cget("mode")) != "determinate":
+            self.progress.stop()
+            self.progress.config(mode="determinate")
+        self.progress.config(value=pct)
+        self.pct_lbl.config(text=f"{pct:.0f}%")
+
+    def progress_cb(self, label):
+        """A worker-thread callback: (pct, count, size?) -> status text + bar."""
+        def cb(pct, count=None, size=None):
+            extra = ""
+            if count is not None:
+                extra = "  ·  " + T("{n} files", n=f"{count:,}") + (f", {human_size(size)}" if size is not None else "")
+            self.after(0, lambda: (self.set_progress(pct), self.status(f"{T(label)}  {pct:.0f}%{extra}")))
+        return cb
+
     def status(self, text, kind="info"):
         color = {"info": C["muted"], "ok": C["link"], "warn": C["warn"], "error": C["danger"]}[kind]
-        self.status_lbl.config(text=text, fg=color)
+        self.status_lbl.config(text=T(text), fg=color)
 
     def run_async(self, label, work, on_ok=None, on_err=None):
         self.busy += 1
         self._set_busy(True)
-        self.status(label)
+        self.status(T(label))
 
         def worker():
             try:
@@ -1747,7 +1872,7 @@ class App(tk.Tk):
             e, _tb = payload
             msg = describe_net_error(e)
             self.log(f"Error: {msg}")
-            self.status(f"Error: {msg}", "error")
+            self.status(T("Error: {msg}", msg=msg), "error")
             if on_err:
                 on_err(e)
             else:
@@ -1755,11 +1880,15 @@ class App(tk.Tk):
 
     def _set_busy(self, on):
         if on:
-            self.progress.pack(side="right", padx=(0, 14))
+            self.progress.pack(side=RIGHT, padx=(0, 14))
+            self.pct_lbl.pack(side=RIGHT, padx=(0, 8))
+            self.pct_lbl.config(text="")
+            self.progress.config(mode="indeterminate", value=0)
             self.progress.start(12)
         else:
             self.progress.stop()
             self.progress.pack_forget()
+            self.pct_lbl.pack_forget()
         for w in self.busy_widgets:
             try:
                 if w.winfo_exists():
@@ -1780,10 +1909,11 @@ class App(tk.Tk):
     # ----------------------------------------------------------------- layout
     def _build_layout(self):
         root = tk.Frame(self, bg=C["bg"])
+        self.root_frame = root
         root.pack(fill="both", expand=True)
 
         side = tk.Frame(root, bg=C["side"], width=px(230))
-        side.pack(side="left", fill="y")
+        side.pack(side=LEFT, fill="y")
         side.pack_propagate(False)
 
         brand = tk.Frame(side, bg=C["side"])
@@ -1791,13 +1921,13 @@ class App(tk.Tk):
         try:
             img = tk.PhotoImage(file=resource_path("logo.png"))
             self._logo = img.subsample(max(1, img.height() // 40))
-            tk.Label(brand, image=self._logo, bg=C["side"]).pack(side="left", padx=(0, 10))
+            tk.Label(brand, image=self._logo, bg=C["side"]).pack(side=LEFT, padx=(0, 10))
         except Exception:
             pass
         tb = tk.Frame(brand, bg=C["side"])
-        tb.pack(side="left")
-        tk.Label(tb, text="PC Savegame", bg=C["side"], fg=C["text"], font=self.F(12, "bold")).pack(anchor="w")
-        tk.Label(tb, text="Manager", bg=C["side"], fg=C["muted"], font=self.F(10)).pack(anchor="w")
+        tb.pack(side=LEFT)
+        tk.Label(tb, text=T("PC Savegame"), bg=C["side"], fg=C["text"], font=self.F(12, "bold")).pack(anchor=W)
+        tk.Label(tb, text=T("Manager"), bg=C["side"], fg=C["muted"], font=self.F(10)).pack(anchor=W)
 
         self.nav = {}
         for key, label in (("backup", "Games"), ("apps", "Apps"), ("restore", "Restore"),
@@ -1806,21 +1936,31 @@ class App(tk.Tk):
 
         foot = tk.Frame(side, bg=C["side"])
         foot.pack(side="bottom", fill="x", padx=18, pady=16)
-        tk.Label(foot, text="GAME DATABASE", bg=C["side"], fg=C["faint"], font=self.F(8, "bold")).pack(anchor="w")
-        self.db_lbl = tk.Label(foot, text="Loading…", bg=C["side"], fg=C["muted"], font=self.F(9),
-                               justify="left", wraplength=px(190), anchor="w")
-        self.db_lbl.pack(anchor="w", pady=(4, 2), fill="x")
-        link_label(foot, "Update now", lambda: self.load_index(force=True), C["side"], self.F(9)).pack(anchor="w")
+        prefs = tk.Frame(foot, bg=C["side"])
+        prefs.pack(fill="x", pady=(0, 16))
+        dark = C["mode"] == "dark"
+        self._pill(prefs, ("☀  " + T("Light")) if dark else ("☾  " + T("Dark")),
+                   lambda: self.set_pref("theme", "light" if dark else "dark")).pack(side=LEFT)
+        self._pill(prefs, "English" if RTL else "العربية",
+                   lambda: self.set_pref("lang", "en" if RTL else "ar")).pack(side=LEFT, padx=6)
+
+        tk.Label(foot, text=T("GAME DATABASE"), bg=C["side"], fg=C["faint"], font=self.F(8, "bold")).pack(anchor=W)
+        self.db_lbl = tk.Label(foot, text=T("Loading…"), bg=C["side"], fg=C["muted"], font=self.F(9),
+                               justify=JUST, wraplength=px(190), anchor=W)
+        self.db_lbl.pack(anchor=W, pady=(4, 2), fill="x")
+        link_label(foot, "Update now", lambda: self.load_index(force=True), C["side"], self.F(9)).pack(anchor=W)
 
         main = tk.Frame(root, bg=C["bg"])
-        main.pack(side="left", fill="both", expand=True)
+        main.pack(side=LEFT, fill="both", expand=True)
 
         status = tk.Frame(main, bg=C["side"], height=px(34))
         status.pack(fill="x", side="bottom")
         status.pack_propagate(False)
-        self.status_lbl = tk.Label(status, text="Ready", bg=C["side"], fg=C["muted"], font=self.F(9), anchor="w")
-        self.status_lbl.pack(side="left", padx=14, fill="x", expand=True)
-        self.progress = ttk.Progressbar(status, mode="indeterminate", length=px(160))
+        self.status_lbl = tk.Label(status, text=T("Ready"), bg=C["side"], fg=C["muted"], font=self.F(9), anchor=W)
+        self.status_lbl.pack(side=LEFT, padx=14, fill="x", expand=True)
+        self.progress = ttk.Progressbar(status, mode="indeterminate", length=px(200), maximum=100)
+        self.pct_lbl = tk.Label(status, text="", bg=C["side"], fg=C["text"], font=self.F(9, "bold"),
+                                width=5, anchor=E)
 
         self.pages = {}
         self.page_host = tk.Frame(main, bg=C["bg"])
@@ -1832,21 +1972,75 @@ class App(tk.Tk):
         self._build_cloud_page()
         self._build_about_page()
 
+    def _pill(self, parent, text, cmd):
+        """Small rounded-looking toggle button for the sidebar."""
+        lbl = tk.Label(parent, text=text, bg=C["card2"], fg=C["text"], font=self.F(9), padx=10, pady=4,
+                       cursor="hand2", highlightthickness=1, highlightbackground=C["border"])
+        lbl.bind("<Button-1>", lambda e: cmd())
+        lbl.bind("<Enter>", lambda e: lbl.config(bg=C["hover"]))
+        lbl.bind("<Leave>", lambda e: lbl.config(bg=C["card2"]))
+        return lbl
+
+    def set_pref(self, key, value):
+        if self.busy:
+            self.status("Wait for the current task to finish.", "warn")
+            return
+        self.settings.set(key, value)
+        self.rebuild()
+
+    def rebuild(self):
+        """Re-create the whole window after a theme or language change, keeping what the user was doing."""
+        state = {
+            "game": self.game_text(), "found": list(self.found_paths), "found_game": self.found_game,
+            "page": self.current_page or "backup", "log": self.log_text.get("1.0", "end-1c"),
+            "cloud_save": self.cloud_save.get(), "cloud_drive": self.cloud_drive.get(),
+            "apps_checked": set(self.apps_ct.checked),
+        }
+        set_theme(self.settings.get("theme", "dark"))
+        set_language(self.settings.get("lang", "en"))
+        for w in self.winfo_children():
+            w.destroy()
+        self.busy_widgets = []
+        self.pages, self.nav = {}, {}
+        self.apps_loaded = False
+        self.configure(bg=C["bg"])
+        self.F = apply_theme(self, self.fam)
+        self._build_layout()
+
+        if state["game"]:
+            self.set_game_text(state["game"])
+        self.found_game = state["found_game"]
+        if state["found"]:
+            self._fill_paths(state["found"])
+            self.match_lbl.config(text=f"{self.found_game}  ·  " +
+                                  T("{n} save location(s) on this PC", n=len(state["found"])))
+        self.log_text.config(state="normal")
+        self.log_text.insert("end", state["log"] + ("\n" if state["log"] else ""))
+        self.log_text.see("end")
+        self.log_text.config(state="disabled")
+        self.cloud_save.set(state["cloud_save"])
+        self.cloud_drive.set(state["cloud_drive"])
+        self.apps_ct.checked = state["apps_checked"]
+        if self.index is not None:
+            self._update_db_label()
+        self.show_page(state["page"])
+        dark_title_bar(self)
+
     def _nav_item(self, side, key, label):
         row = tk.Frame(side, bg=C["side"], cursor="hand2")
         row.pack(fill="x", padx=10, pady=2)
         bar = tk.Frame(row, bg=C["side"], width=3)
-        bar.pack(side="left", fill="y", pady=8)
+        bar.pack(side=LEFT, fill="y", pady=8)
         glyph, gfont = self.icon(key)
         ic = tk.Label(row, text=glyph, font=gfont, bg=C["side"], fg=C["muted"], width=2)
-        ic.pack(side="left", padx=(10, 6), pady=9)
-        tx = tk.Label(row, text=label, font=self.F(11), bg=C["side"], fg=C["muted"], anchor="w")
-        tx.pack(side="left", fill="x", expand=True)
+        ic.pack(side=LEFT, padx=(10, 6), pady=9)
+        tx = tk.Label(row, text=T(label), font=self.F(11), bg=C["side"], fg=C["muted"], anchor=W)
+        tx.pack(side=LEFT, fill="x", expand=True)
         parts = (row, ic, tx)
 
         def paint(hover=False):
             sel = self.current_page == key
-            bg = "#1c1d23" if sel else ("#16171c" if hover else C["side"])
+            bg = C["nav_sel"] if sel else (C["nav_hover"] if hover else C["side"])
             for p in parts:
                 p.config(bg=bg)
             bar.config(bg=C["accent"] if sel else bg)
@@ -1879,11 +2073,12 @@ class App(tk.Tk):
     def _page(self, key, title, subtitle):
         page = tk.Frame(self.page_host, bg=C["bg"])
         self.pages[key] = page
-        ttk.Label(page, text=title, style="H1.TLabel").pack(anchor="w")
-        ttk.Label(page, text=subtitle, style="Sub.TLabel").pack(anchor="w", pady=(2, 16))
+        ttk.Label(page, text=T(title), style="H1.TLabel").pack(anchor=W)
+        ttk.Label(page, text=T(subtitle), style="Sub.TLabel").pack(anchor=W, pady=(2, 16))
         return page
 
     def _placeholder(self, entry, text):
+        text = T(text)
         entry._ph_on = False
 
         def show(_=None):
@@ -1916,19 +2111,19 @@ class App(tk.Tk):
         row = ttk.Frame(c, style="Card.TFrame")
         row.pack(fill="x")
         self.game_entry = ttk.Entry(row, style="Search.TEntry", font=self.F(12))
-        self.game_entry.pack(side="left", fill="x", expand=True)
+        self.game_entry.pack(side=LEFT, fill="x", expand=True)
         self._placeholder(self.game_entry, "Type a game name…   e.g. Hollow Knight")
-        self.find_btn = ttk.Button(row, text="Find saves", style="Accent.TButton", command=self.on_find)
-        self.find_btn.pack(side="left", padx=(10, 0), ipady=3)
-        self.scan_btn = ttk.Button(row, text="Scan my PC", command=self.on_scan)
-        self.scan_btn.pack(side="left", padx=(8, 0), ipady=3)
+        self.find_btn = ttk.Button(row, text=T("Find saves"), style="Accent.TButton", command=self.on_find)
+        self.find_btn.pack(side=LEFT, padx=(10, 0), ipady=3)
+        self.scan_btn = ttk.Button(row, text=T("Scan my PC"), command=self.on_scan)
+        self.scan_btn.pack(side=LEFT, padx=(8, 0), ipady=3)
         self.busy_widgets += [self.find_btn, self.scan_btn]
 
         self.ac = Autocomplete(self, self.game_entry, self.fetch_suggestions, lambda v: self.on_find(),
                                self.F(11))
-        self.match_lbl = ttk.Label(c, text="Suggestions appear as you type. Scan my PC finds every game "
-                                           "with saves on this computer.", style="CardMuted.TLabel")
-        self.match_lbl.pack(anchor="w", pady=(10, 0))
+        self.match_lbl = ttk.Label(c, text=T("Suggestions appear as you type. Scan my PC finds every game "
+                                           "with saves on this computer."), style="CardMuted.TLabel")
+        self.match_lbl.pack(anchor=W, pady=(10, 0))
 
         outer2, c2 = card(page, "Save locations", padding=(16, 14))
         btns = ttk.Frame(c2, style="Card.TFrame")
@@ -1939,31 +2134,31 @@ class App(tk.Tk):
         ], height=5)
         wrap.pack(fill="both", expand=True, pady=(10, 10))
         self.paths_tree.bind("<Double-1>", lambda e: self._open_selected_path())
-        self.empty_lbl = tk.Label(wrap, text="Search for a game to see where its saves are.",
+        self.empty_lbl = tk.Label(wrap, text=T("Search for a game to see where its saves are."),
                                   bg=C["field"], fg=C["faint"], font=self.F(10))
         self.empty_lbl.place(relx=0.5, rely=0.55, anchor="center")
 
-        ttk.Button(btns, text="Open", command=self._open_selected_path).pack(side="left")
-        ttk.Button(btns, text="Add folder…", command=self._add_folder).pack(side="left", padx=6)
-        ttk.Button(btns, text="Add file…", command=self._add_file).pack(side="left")
-        ttk.Button(btns, text="Remove", command=self._remove_paths).pack(side="left", padx=6)
+        ttk.Button(btns, text=T("Open"), command=self._open_selected_path).pack(side=LEFT)
+        ttk.Button(btns, text=T("Add folder…"), command=self._add_folder).pack(side=LEFT, padx=6)
+        ttk.Button(btns, text=T("Add file…"), command=self._add_file).pack(side=LEFT)
+        ttk.Button(btns, text=T("Remove"), command=self._remove_paths).pack(side=LEFT, padx=6)
 
         outer3, c3 = card(page, padding=(16, 12))
         r = ttk.Frame(c3, style="Card.TFrame")
         r.pack(fill="x")
-        ttk.Label(r, text="Backup folder", style="Card.TLabel").pack(side="left", padx=(0, 10))
-        ttk.Entry(r, textvariable=self.backup_dir).pack(side="left", fill="x", expand=True)
-        ttk.Button(r, text="Browse…", command=self.on_browse_backup_dir).pack(side="left", padx=(8, 0))
-        ttk.Button(r, text="Open", command=self._open_backup_root).pack(side="left", padx=(6, 0))
-        self.backup_btn = ttk.Button(r, text="Back up", style="Accent.TButton", command=self.on_backup)
-        self.backup_btn.pack(side="left", padx=(12, 0), ipadx=10)
+        ttk.Label(r, text=T("Backup folder"), style="Card.TLabel").pack(side=LEFT, padx=(0, 10))
+        ttk.Entry(r, textvariable=self.backup_dir, width=12).pack(side=LEFT, fill="x", expand=True)
+        ttk.Button(r, text=T("Browse…"), command=self.on_browse_backup_dir).pack(side=LEFT, padx=(8, 0))
+        ttk.Button(r, text=T("Open"), command=self._open_backup_root).pack(side=LEFT, padx=(6, 0))
+        self.backup_btn = ttk.Button(r, text=T("Back up"), style="Accent.TButton", command=self.on_backup)
+        self.backup_btn.pack(side=LEFT, padx=(12, 0), ipadx=10)
         self.backup_btn.state(["disabled"])
         self.busy_widgets.append(self.backup_btn)
 
         logwrap = tk.Frame(page, bg=C["bg"])
-        tk.Label(logwrap, text="ACTIVITY", bg=C["bg"], fg=C["faint"], font=self.F(8, "bold")).pack(anchor="w")
+        tk.Label(logwrap, text=T("ACTIVITY"), bg=C["bg"], fg=C["faint"], font=self.F(8, "bold")).pack(anchor=W)
         self.log_text = tk.Text(logwrap, height=4, bg=C["side"], fg=C["muted"], bd=0, highlightthickness=0,
-                                font=("Consolas" if IS_WINDOWS else "DejaVu Sans Mono", 9), wrap="word",
+                                font=self.F(9), wrap="word",
                                 padx=10, pady=6, state="disabled", insertbackground=C["text"])
         self.log_text.pack(fill="x", pady=(4, 0))
 
@@ -1984,7 +2179,7 @@ class App(tk.Tk):
 
     # ----------------------------------------------------- game index / search
     def load_index(self, force=False):
-        self.db_lbl.config(text="Updating…" if force else "Loading…")
+        self.db_lbl.config(text=T("Updating…") if force else T("Loading…"))
 
         def work():
             idx = None if force else GameIndex.load()
@@ -1995,8 +2190,13 @@ class App(tk.Tk):
             old = idx or GameIndex.load()
 
             def prog(got, total):
-                pct = f" {got * 100 // total}%" if total else f" {human_size(got)}"
-                self.after(0, lambda: self.db_lbl.config(text="Downloading game list…" + pct))
+                if total:
+                    p = got * 100 / total
+                    self.after(0, lambda: (self.db_lbl.config(text=T("Downloading game list…") + f" {p:.0f}%"),
+                                           self.set_progress(p),
+                                           self.status(T("Downloading game list…") + f"  {p:.0f}%")))
+                else:
+                    self.after(0, lambda: self.db_lbl.config(text=T("Downloading game list…") + f" {human_size(got)}"))
 
             try:
                 return download_index(old, prog), None
@@ -2017,8 +2217,8 @@ class App(tk.Tk):
 
         def err(e):
             self.index_error = describe_net_error(e)
-            self.db_lbl.config(text=f"Couldn't download the game list ({self.index_error}). "
-                                    "Using PCGamingWiki directly.")
+            self.db_lbl.config(text=T("Couldn't download the game list ({err}). Using PCGamingWiki directly.",
+                                      err=self.index_error))
             self.status("Game list unavailable, using PCGamingWiki directly", "warn")
 
         self.run_async("Loading game list…", work, ok, err)
@@ -2027,8 +2227,9 @@ class App(tk.Tk):
         if not self.index:
             return
         age = datetime.datetime.now() - datetime.datetime.fromtimestamp(self.index.fetched or 0)
-        when = "today" if age.days < 1 else ("yesterday" if age.days == 1 else f"{age.days} days ago")
-        self.db_lbl.config(text=f"{len(self.index):,} games\nUpdated {when}")
+        when = T("today") if age.days < 1 else (T("yesterday") if age.days == 1 else
+                                                 T("{n} days ago", n=age.days))
+        self.db_lbl.config(text=T("{n} games", n=f"{len(self.index):,}") + "\n" + T("Updated {when}", when=when))
 
     def fetch_suggestions(self, query, deliver):
         if self.index is not None:
@@ -2040,7 +2241,7 @@ class App(tk.Tk):
                 res = pcgw_suggest(query)
             except Exception as e:
                 res = []
-                msg = f"PCGamingWiki suggestions failed: {describe_net_error(e)}"
+                msg = T("PCGamingWiki suggestions failed: {err}", err=describe_net_error(e))
                 self.after(0, lambda: self.status(msg, "error"))
             self.after(0, lambda: deliver(res))
 
@@ -2092,22 +2293,23 @@ class App(tk.Tk):
             self.found_game = res["name"]
             if res["name"].lower() != game.lower():
                 self.set_game_text(res["name"])
-            src = "Ludusavi manifest" if res["source"] == "manifest" else "PCGamingWiki"
+            src = T("Ludusavi manifest") if res["source"] == "manifest" else "PCGamingWiki"
             if found:
-                self.match_lbl.config(text=f"{res['name']}  ·  {len(found)} save location(s) on this PC  ·  "
-                                           f"source: {src}")
-                self.status(f"Found {len(found)} save location(s) for {res['name']}", "ok")
+                self.match_lbl.config(text=f"{res['name']}  ·  " +
+                                      T("{n} save location(s) on this PC", n=len(found)) + "  ·  " +
+                                      T("source: {src}", src=src))
+                self.status(T("Found {n} save location(s) for {name}", n=len(found), name=res['name']), "ok")
                 self.log(f"{res['name']}: {len(found)} location(s) found ({res['checked']} checked).")
             else:
-                self.match_lbl.config(text=f"{res['name']}  ·  no saves found on this PC. If you know where they "
-                                           "are, use Add folder…")
+                self.match_lbl.config(text=f"{res['name']}  ·  " +
+                                      T("no saves found on this PC. If you know where they are, use Add folder…"))
                 self.status("No saves found. Is the game installed, and has it been played at least once?", "warn")
                 self.log(f"{res['name']}: nothing found in {res['checked']} known location(s).")
                 if res.get("net_error"):
                     self.log(f"PCGamingWiki fallback failed: {res['net_error']}")
             self._fill_paths(found)
 
-        self.run_async(f"Finding saves for {game}…", work, ok)
+        self.run_async(T("Finding saves for {name}…", name=game), work, ok)
 
     def _fill_paths(self, paths):
         self.found_paths = list(paths)
@@ -2119,7 +2321,7 @@ class App(tk.Tk):
             self.empty_lbl.place(relx=0.5, rely=0.55, anchor="center")
         rows = []
         for i, p in enumerate(paths):
-            iid = t.insert("", "end", iid=str(i), values=(p, "Folder" if os.path.isdir(p) else "File", "…", "…"),
+            iid = t.insert("", "end", iid=str(i), values=(p, T("Folder") if os.path.isdir(p) else T("File"), "…", "…"),
                            tags=("odd",) if i % 2 else ())
             rows.append((iid, p))
         self._update_backup_btn()
@@ -2192,11 +2394,13 @@ class App(tk.Tk):
             os.makedirs(root, exist_ok=True)
             made = []
             for i, (name, items, regs, kind) in enumerate(jobs, 1):
-                label = f"{i}/{total}: {name}" if total > 1 else name
-                self.after(0, lambda l=label: self.status(f"Backing up {l}…"))
+                label = T("Backing up {i}/{n}: {name}", i=i, n=total, name=name) if total > 1 \
+                    else T("Backing up {name}", name=name)
+                one = self.progress_cb(label)
 
-                def prog(n, size, l=label):
-                    self.after(0, lambda: self.status(f"Backing up {l}  ·  {n:,} files, {human_size(size)}"))
+                def prog(pct, n, size, i=i, one=one):
+                    # overall percentage across all jobs; text shows this item's files
+                    one(((i - 1) * 100 + pct) / total, n, size)
 
                 made.append(make_backup(name, items, root, self.log, registry=regs, kind=kind, progress=prog))
             return made
@@ -2204,14 +2408,15 @@ class App(tk.Tk):
         def ok(made):
             files = sum(c for _z, c in made)
             where = made[0][0] if len(made) == 1 else root
-            what = jobs[0][0] if len(made) == 1 else f"{len(made)} items"
-            self.status(f"Backed up {what} ({files:,} files)", "ok")
+            what = jobs[0][0] if len(made) == 1 else T("{n} items", n=len(made))
+            self.status(T("Backed up {what} ({n} files)", what=what, n=f"{files:,}"), "ok")
             owner = parent if parent is not None and parent.winfo_exists() else self
-            if messagebox.askyesno(APP_NAME, f"Backed up {what} ({files:,} files) to:\n\n{where}\n\n"
-                                             "Show it in Explorer?", parent=owner):
+            if messagebox.askyesno(APP_NAME, T("Backed up {what} ({n} files) to:\n\n{where}\n\nShow it in Explorer?",
+                                               what=what, n=f"{files:,}", where=where), parent=owner):
                 open_in_explorer(where)
 
-        self.run_async(f"Backing up {total} item(s)…" if total > 1 else f"Backing up {jobs[0][0]}…", work, ok)
+        self.run_async(T("Backing up {n} item(s)…", n=total) if total > 1 else T("Backing up {name}", name=jobs[0][0]),
+                       work, ok)
 
     # ------------------------------------------------------------- scan PC
     def on_scan(self):
@@ -2228,15 +2433,15 @@ class App(tk.Tk):
                 found, _ = find_saves_in_manifest(entry, ctx, include_config=False)
                 if found:
                     hits.append((name, found))
-                if i % 400 == 0:
-                    pct, n = i * 100 // total, len(hits)
-                    self.after(0, lambda pct=pct, n=n: self.status(
-                        f"Scanning your PC… {pct}%  ·  {n} game(s) with saves so far"))
+                if i % 200 == 0:
+                    pct, n = i * 100 / total, len(hits)
+                    self.after(0, lambda pct=pct, n=n: (self.set_progress(pct), self.status(
+                        T("Scanning your PC…") + f"  {pct:.0f}%  ·  " + T("{n} game(s) with saves so far", n=n))))
             return hits
 
         def ok(hits):
             self.log(f"Scan finished: saves found for {len(hits)} game(s).")
-            self.status(f"Scan finished: {len(hits)} game(s) with saves on this PC", "ok")
+            self.status(T("Scan finished: {n} game(s) with saves on this PC", n=len(hits)), "ok")
             ScanDialog(self, hits)
 
         self.log("Scanning this PC for saves of every known game…")
@@ -2250,9 +2455,9 @@ class App(tk.Tk):
         outer.pack(fill="both", expand=True)
         top = ttk.Frame(c, style="Card.TFrame")
         top.pack(fill="x")
-        ttk.Label(top, text="Backups in your backup folder", style="CardTitle.TLabel").pack(side="left")
-        ttk.Button(top, text="Browse ZIP…", command=self.browse_zip).pack(side="right")
-        ttk.Button(top, text="Refresh", command=self.refresh_backups).pack(side="right", padx=6)
+        ttk.Label(top, text=T("Backups in your backup folder"), style="CardTitle.TLabel").pack(side=LEFT)
+        ttk.Button(top, text=T("Browse ZIP…"), command=self.browse_zip).pack(side=RIGHT)
+        ttk.Button(top, text=T("Refresh"), command=self.refresh_backups).pack(side=RIGHT, padx=6)
 
         self.restore_filter = tk.StringVar()
         fe = ttk.Entry(c, textvariable=self.restore_filter)
@@ -2269,14 +2474,14 @@ class App(tk.Tk):
         self.backups_tree.bind("<<TreeviewSelect>>", lambda e: self._on_backup_selected())
         self.backups_tree.bind("<Double-1>", lambda e: self.restore_selected())
 
-        self.restore_info = ttk.Label(c, text="", style="CardMuted.TLabel", justify="left", wraplength=760)
-        self.restore_info.pack(anchor="w", fill="x")
+        self.restore_info = ttk.Label(c, text="", style="CardMuted.TLabel", justify=JUST, wraplength=760)
+        self.restore_info.pack(anchor=W, fill="x")
 
         bar = ttk.Frame(c, style="Card.TFrame")
         bar.pack(fill="x", pady=(10, 0))
-        ttk.Button(bar, text="Show in Explorer", command=self._show_backup).pack(side="left")
-        self.restore_btn = ttk.Button(bar, text="Restore", style="Accent.TButton", command=self.restore_selected)
-        self.restore_btn.pack(side="right", ipadx=10)
+        ttk.Button(bar, text=T("Show in Explorer"), command=self._show_backup).pack(side=LEFT)
+        self.restore_btn = ttk.Button(bar, text=T("Restore"), style="Accent.TButton", command=self.restore_selected)
+        self.restore_btn.pack(side=RIGHT, ipadx=10)
         self.busy_widgets.append(self.restore_btn)
         self.backups = []
         self.extra_zip = None
@@ -2302,13 +2507,13 @@ class App(tk.Tk):
             if flt and flt not in b["game"].lower():
                 continue
             t.insert("", "end", iid=b["path"], tags=("odd",) if n % 2 else (), values=(
-                b["game"], "App" if b.get("kind") == "app" else "Game",
+                b["game"], T("App") if b.get("kind") == "app" else T("Game"),
                 datetime.datetime.fromtimestamp(b["mtime"]).strftime("%Y-%m-%d  %H:%M"),
                 "" if b["files"] is None else f"{b['files']:,}", human_size(b["size"])))
             n += 1
-        self.restore_info.config(text="Select a backup to see where its files go." if n else
-                                 "No backups here yet. Make one on the Backup page, or use Browse ZIP… "
-                                 "to pick one from somewhere else.")
+        self.restore_info.config(text=T("Select a backup to see where its files go.") if n else
+                                 T("No backups here yet. Make one on the Backup page, or use Browse ZIP… "
+                                   "to pick one from somewhere else."))
 
     def _sel_backup(self):
         sel = self.backups_tree.selection()
@@ -2326,17 +2531,17 @@ class App(tk.Tk):
         try:
             meta = read_backup_meta(p)
             bases = [r["base"] for r in meta.get("paths", [])]
-            txt = "Restores to:\n" + "\n".join("  •  " + b for b in bases[:6])
+            txt = T("Restores to:") + "\n" + "\n".join("  •  " + b for b in bases[:6])
             if len(bases) > 6:
-                txt += f"\n  … and {len(bases) - 6} more"
+                txt += "\n  " + T("… and {n} more", n=len(bases) - 6)
             for reg in meta.get("registry", []):
-                txt += f"\n  •  Registry: {reg['key']}"
+                txt += "\n  •  " + T("Registry: {key}", key=reg['key'])
             self.restore_info.config(text=txt)
         except Exception as e:
             self.restore_info.config(text=str(e))
 
     def browse_zip(self):
-        f = filedialog.askopenfilename(parent=self, filetypes=[("Backup ZIP", "*.zip")],
+        f = filedialog.askopenfilename(parent=self, filetypes=[(T("Backup ZIP"), "*.zip")],
                                        initialdir=self.backup_dir.get())
         if not f:
             return
@@ -2365,16 +2570,19 @@ class App(tk.Tk):
             if not items and not meta.get("registry"):
                 messagebox.showinfo(APP_NAME, "There's nothing to restore in this backup.", parent=self)
                 return
-            msg = f"Restore {len(items):,} file(s) for {game}?" if items else f"Restore {game}?"
+            msg = T("Restore {n} file(s) for {name}?", n=f"{len(items):,}", name=game) if items \
+                else T("Restore {name}?", name=game)
             if meta.get("registry"):
-                msg += "\n\nIts registry settings are restored too."
+                msg += "\n\n" + T("Its registry settings are restored too.")
             app = next((a for a in APP_CATALOG if a["name"] == game), None)
             running = running_processes(app.get("procs", [])) if app else []
             if running:
-                msg += f"\n\n{', '.join(running)} is running. Quit it first, or it may overwrite what you restore."
+                msg += "\n\n" + T("{apps} is running. Quit it first, or it may overwrite what you restore.",
+                                   apps=", ".join(running))
             if existing:
-                msg += (f"\n\n{len(existing):,} file(s) already exist and will be replaced. "
-                        "Your current saves are backed up first, so you can go back.")
+                msg += "\n\n" + T("{n} file(s) already exist and will be replaced. "
+                                   "Your current saves are backed up first, so you can go back.",
+                                   n=f"{len(existing):,}")
             if not messagebox.askokcancel(APP_NAME, msg, parent=self, icon="warning" if existing else "question"):
                 return
             root = self.backup_dir.get().strip() or DEFAULT_BACKUP_DIR
@@ -2388,17 +2596,17 @@ class App(tk.Tk):
                         safety, _ = make_backup(game, bases, root, self.log, tag="before-restore",
                                                 registry=[r["key"] for r in meta.get("registry", [])],
                                                 kind=meta.get("kind", "game"))
-                return do_restore(zp, items, meta, self.log), safety
+                return do_restore(zp, items, meta, self.log, self.progress_cb(T("Restoring {name}…", name=game))), safety
 
             def done(res):
                 count, safety = res
                 self.log(f"Restored {count} file(s) for {game}.")
-                self.status(f"Restored {count} file(s) for {game}", "ok")
-                extra = f"\n\nYour previous saves were kept in:\n{safety}" if safety else ""
-                messagebox.showinfo(APP_NAME, f"Restored {count:,} file(s).{extra}", parent=self)
+                self.status(T("Restored {n} file(s) for {name}", n=count, name=game), "ok")
+                extra = "\n\n" + T("Your previous saves were kept in:") + f"\n{safety}" if safety else ""
+                messagebox.showinfo(APP_NAME, T("Restored {n} file(s).", n=f"{count:,}") + extra, parent=self)
                 self.refresh_backups()
 
-            self.run_async(f"Restoring {game}…", work, done)
+            self.run_async(T("Restoring {name}…", name=game), work, done)
 
         self.run_async("Checking backup…", lambda: plan_restore(zp), ok)
 
@@ -2411,15 +2619,15 @@ class App(tk.Tk):
 
         top = ttk.Frame(c, style="Card.TFrame")
         top.pack(fill="x")
-        ttk.Label(top, text="Apps found on this PC", style="CardTitle.TLabel").pack(side="left")
-        ttk.Button(top, text="Refresh", command=self.refresh_apps).pack(side="right")
-        ttk.Button(top, text="Remove custom app", command=self._remove_custom_app).pack(side="right", padx=6)
-        ttk.Button(top, text="Add custom app…", command=self._add_custom_app).pack(side="right")
+        ttk.Label(top, text=T("Apps found on this PC"), style="CardTitle.TLabel").pack(side=LEFT)
+        ttk.Button(top, text=T("Refresh"), command=self.refresh_apps).pack(side=RIGHT)
+        ttk.Button(top, text=T("Remove custom app"), command=self._remove_custom_app).pack(side=RIGHT, padx=6)
+        ttk.Button(top, text=T("Add custom app…"), command=self._add_custom_app).pack(side=RIGHT)
 
         bar = ttk.Frame(c, style="Card.TFrame")
         bar.pack(side="bottom", fill="x", pady=(10, 0))
-        self.apps_info = ttk.Label(c, text="", style="CardMuted.TLabel", justify="left", wraplength=px(760))
-        self.apps_info.pack(side="bottom", anchor="w", fill="x")
+        self.apps_info = ttk.Label(c, text="", style="CardMuted.TLabel", justify=JUST, wraplength=px(760))
+        self.apps_info.pack(side="bottom", anchor=W, fill="x")
 
         self.apps_ct = CheckTree(c, [("app", "App", 230, False, "w"), ("what", "What's included", 380, True, "w"),
                                      ("size", "Size", 90, False, "e")], height=9, on_change=self._apps_count)
@@ -2427,12 +2635,12 @@ class App(tk.Tk):
         self.apps_ct.tree.bind("<<TreeviewSelect>>", lambda e: self._apps_details())
         self.apps_ct.tree.bind("<Double-1>", lambda e: self._apps_open(e))
 
-        ttk.Button(bar, text="Select all", command=lambda: self.apps_ct.check_all(True)).pack(side="left")
-        ttk.Button(bar, text="Select none", command=lambda: self.apps_ct.check_all(False)).pack(side="left", padx=6)
+        ttk.Button(bar, text=T("Select all"), command=lambda: self.apps_ct.check_all(True)).pack(side=LEFT)
+        ttk.Button(bar, text=T("Select none"), command=lambda: self.apps_ct.check_all(False)).pack(side=LEFT, padx=6)
         self.apps_count_lbl = ttk.Label(bar, text="", style="CardMuted.TLabel")
-        self.apps_count_lbl.pack(side="left", padx=(8, 0))
-        self.apps_btn = ttk.Button(bar, text="Back up checked", style="Accent.TButton", command=self.on_backup_apps)
-        self.apps_btn.pack(side="right", ipadx=10)
+        self.apps_count_lbl.pack(side=LEFT, padx=(8, 0))
+        self.apps_btn = ttk.Button(bar, text=T("Back up checked"), style="Accent.TButton", command=self.on_backup_apps)
+        self.apps_btn.pack(side=RIGHT, ipadx=10)
         self.busy_widgets.append(self.apps_btn)
         self.apps = {}
         self.app_sizes = {}
@@ -2457,14 +2665,15 @@ class App(tk.Tk):
             ct.checked = keep
             ct.clear()
             for i, a in enumerate(found):
-                what = a["note"] or ", ".join(os.path.basename(it["path"]) for it in a["items"])
+                what = T(a["note"]) if a["note"] else ", ".join(os.path.basename(it["path"]) for it in a["items"])
                 if a["custom"]:
-                    what = "Custom: " + "; ".join(it["path"] for it in a["items"])
-                ct.insert(a["name"], (a["name"], what, "…" if a["items"] else "registry"),
+                    what = T("Custom: {paths}", paths="; ".join(it["path"] for it in a["items"]))
+                ct.insert(a["name"], (a["name"], what, "…" if a["items"] else T("registry")),
                           tags=("odd",) if i % 2 else ())
             ct._changed()
-            self.apps_info.config(text=f"{len(found)} of {len(catalog)} supported apps are on this PC. "
-                                       "Missing one? Add custom app… lets you pick its folders.")
+            self.apps_info.config(text=T("{n} of {total} supported apps are on this PC. "
+                                         "Missing one? Add custom app… lets you pick its folders.",
+                                         n=len(found), total=len(catalog)))
             threading.Thread(target=self._calc_app_sizes, args=(found,), daemon=True).start()
 
         self.run_async("Looking for apps…", work, ok)
@@ -2483,19 +2692,20 @@ class App(tk.Tk):
     def _apps_count(self):
         names = [n for n in self.apps if n in self.apps_ct.checked]
         total = sum(self.app_sizes.get(n, 0) for n in names)
-        self.apps_count_lbl.config(text=f"{len(names)} checked  ·  {human_size(total)}" if names else "")
-        self.apps_btn.config(text=f"Back up {len(names)} app(s)" if names else "Back up checked")
+        self.apps_count_lbl.config(text=T("{n} checked", n=len(names)) + f"  ·  {human_size(total)}" if names else "")
+        self.apps_btn.config(text=T("Back up {n} app(s)", n=len(names)) if names else T("Back up checked"))
 
     def _apps_details(self):
         sel = self.apps_ct.tree.selection()
         if not sel or sel[0] not in self.apps:
             return
         a = self.apps[sel[0]]
-        lines = [f"  •  {it['path']}" for it in a["items"]] + [f"  •  Registry: {k}" for k in a["registry"]]
+        lines = [f"  •  {it['path']}" for it in a["items"]] + \
+            ["  •  " + T("Registry: {key}", key=k) for k in a["registry"]]
         skip = sorted({x for it in a["items"] for x in it["exclude"]})
-        txt = f"{a['name']} backs up:\n" + "\n".join(lines)
+        txt = T("{name} backs up:", name=a['name']) + "\n" + "\n".join(lines)
         if skip:
-            txt += "\nLeft out: " + ", ".join(skip)
+            txt += "\n" + T("Left out:") + " " + ", ".join(skip)
         self.apps_info.config(text=txt)
 
     def _apps_open(self, e):
@@ -2511,15 +2721,16 @@ class App(tk.Tk):
             return
         name = name.strip()
         if any(a["name"].lower() == name.lower() for a in self._all_apps()):
-            messagebox.showerror(APP_NAME, f"There's already an app called {name}.", parent=self)
+            messagebox.showerror(APP_NAME, T("There's already an app called {name}.", name=name), parent=self)
             return
         paths = []
         while True:
-            d = filedialog.askdirectory(parent=self, title=f"Choose a folder to back up for {name}")
+            d = filedialog.askdirectory(parent=self, title=T("Choose a folder to back up for {name}", name=name))
             if not d:
                 break
             paths.append(os.path.normpath(d))
-            if not messagebox.askyesno(APP_NAME, f"Added:\n{d}\n\nAdd another folder for {name}?", parent=self):
+            if not messagebox.askyesno(APP_NAME, T("Added:\n{path}\n\nAdd another folder for {name}?", path=d, name=name),
+                                       parent=self):
                 break
         if not paths:
             return
@@ -2538,8 +2749,9 @@ class App(tk.Tk):
             messagebox.showinfo(APP_NAME, "Select a custom app in the list first. Built-in apps can't be removed.",
                                 parent=self)
             return
-        if not messagebox.askyesno(APP_NAME, f"Remove {', '.join(pick)} from the list?\n\n"
-                                             "Nothing on your PC or in your backups is deleted.", parent=self):
+        if not messagebox.askyesno(APP_NAME, T("Remove {names} from the list?\n\n"
+                                               "Nothing on your PC or in your backups is deleted.", names=", ".join(pick)),
+                                   parent=self):
             return
         self.settings.set("custom_apps", [a for a in custom if a["name"] not in pick])
         self.refresh_apps()
@@ -2551,9 +2763,9 @@ class App(tk.Tk):
             return
         running = running_processes([p for n in names for p in self.apps[n]["procs"]])
         if running and not messagebox.askyesno(
-                APP_NAME, f"{', '.join(running)} is running.\n\nApps can change their database while it's "
-                          "being copied, which can leave a broken copy. Quit it first for a safe backup "
-                          "(for Plex: right-click its tray icon, Exit).\n\nBack up anyway?",
+                APP_NAME, T("{apps} is running.\n\nApps can change their database while it's "
+                            "being copied, which can leave a broken copy. Quit it first for a safe backup "
+                            "(for Plex: right-click its tray icon, Exit).\n\nBack up anyway?", apps=", ".join(running)),
                 parent=self, icon="warning"):
             return
         self.backup_many([(n, self.apps[n]["items"], self.apps[n]["registry"], "app") for n in names])
@@ -2568,25 +2780,29 @@ class App(tk.Tk):
         self.cloud_drive = tk.StringVar(value=self.settings.get("cloud_drive", ""))
         grid = ttk.Frame(c, style="Card.TFrame")
         grid.pack(fill="x")
-        grid.columnconfigure(1, weight=1)
+
+        def gc(i):          # mirror grid columns for Arabic
+            return 3 - i if RTL else i
+
+        grid.columnconfigure(gc(1), weight=1)
         for r, (label, var, cmd) in enumerate((
                 ("Game's save folder", self.cloud_save, self._browse_cloud_save),
                 ("Cloud folder for this game", self.cloud_drive, self._browse_cloud_drive))):
-            ttk.Label(grid, text=label, style="Card.TLabel").grid(row=r, column=0, sticky="w", padx=(0, 12), pady=5)
+            ttk.Label(grid, text=T(label), style="Card.TLabel").grid(row=r, column=gc(0), sticky=W, padx=12, pady=5)
             e = ttk.Entry(grid, textvariable=var)
-            e.grid(row=r, column=1, sticky="ew", pady=5)
+            e.grid(row=r, column=gc(1), sticky="ew", pady=5)
             e.bind("<FocusOut>", lambda ev: self._cloud_check(), add="+")
-            ttk.Button(grid, text="Browse…", command=cmd).grid(row=r, column=2, padx=(8, 0), pady=5)
-        ttk.Button(grid, text="Use found saves", command=self._cloud_use_found).grid(row=0, column=3, padx=(6, 0))
+            ttk.Button(grid, text=T("Browse…"), command=cmd).grid(row=r, column=gc(2), padx=8, pady=5)
+        ttk.Button(grid, text=T("Use found saves"), command=self._cloud_use_found).grid(row=0, column=gc(3))
 
         bar = ttk.Frame(c, style="Card.TFrame")
         bar.pack(fill="x", pady=(10, 0))
         self.cloud_state = ttk.Label(bar, text="", style="CardMuted.TLabel")
-        self.cloud_state.pack(side="left")
-        self.unlink_btn = ttk.Button(bar, text="Undo link", command=self.on_unlink)
-        self.unlink_btn.pack(side="right", padx=(8, 0))
-        self.link_btn = ttk.Button(bar, text="Link to cloud", style="Accent.TButton", command=self.on_link)
-        self.link_btn.pack(side="right", ipadx=10)
+        self.cloud_state.pack(side=LEFT)
+        self.unlink_btn = ttk.Button(bar, text=T("Undo link"), command=self.on_unlink)
+        self.unlink_btn.pack(side=RIGHT, padx=(8, 0))
+        self.link_btn = ttk.Button(bar, text=T("Link to cloud"), style="Accent.TButton", command=self.on_link)
+        self.link_btn.pack(side=RIGHT, ipadx=10)
         self.busy_widgets += [self.link_btn, self.unlink_btn]
 
         outer2, c2 = card(page, "How it works", padding=(16, 14))
@@ -2609,17 +2825,17 @@ class App(tk.Tk):
         for num, text, link in steps:
             row = tk.Frame(c2, bg=C["card"])
             row.pack(fill="x", pady=4)
-            tk.Label(row, text=num, bg=C["accent_lo"], fg="white", font=self.F(9, "bold"), width=3).pack(
-                side="left", anchor="n", padx=(0, 12), pady=2)
+            tk.Label(row, text=num, bg=C["accent"], fg="white", font=self.F(9, "bold"), width=3).pack(
+                side=LEFT, anchor="n", padx=(0, 12), pady=2)
             body = tk.Frame(row, bg=C["card"])
-            body.pack(side="left", fill="x", expand=True)
+            body.pack(side=LEFT, fill="x", expand=True)
             if link:
-                tk.Label(body, text=text, bg=C["card"], fg=C["text"], font=self.F(10)).pack(side="left")
-                link_label(body, link[0], link[1], C["card"], self.F(10, "underline")).pack(side="left")
+                tk.Label(body, text=T(text), bg=C["card"], fg=C["text"], font=self.F(10)).pack(side=LEFT)
+                link_label(body, link[0], link[1], C["card"], self.F(10, "underline")).pack(side=LEFT)
             else:
-                lbl = tk.Label(body, text=text, bg=C["card"], fg=C["text"], font=self.F(10), justify="left",
-                               anchor="w")
-                lbl.pack(anchor="w", fill="x")
+                lbl = tk.Label(body, text=T(text), bg=C["card"], fg=C["text"], font=self.F(10), justify=JUST,
+                               anchor=W)
+                lbl.pack(anchor=W, fill="x")
                 lbl.bind("<Configure>", lambda e, l=lbl: l.config(wraplength=max(200, e.width - 4)))
 
     def _browse_cloud_save(self):
@@ -2647,13 +2863,13 @@ class App(tk.Tk):
     def _cloud_check(self):
         p = self.cloud_save.get().strip()
         if not p:
-            self.cloud_state.config(text="Choose both folders to get started.")
+            self.cloud_state.config(text=T("Choose both folders to get started."))
         elif is_junction(p):
-            self.cloud_state.config(text=f"Linked  →  {junction_target(p) or 'cloud folder'}")
+            self.cloud_state.config(text=T("Linked  →  {path}", path=junction_target(p) or T("cloud folder")))
         elif os.path.isdir(p):
-            self.cloud_state.config(text="Not linked yet.")
+            self.cloud_state.config(text=T("Not linked yet."))
         else:
-            self.cloud_state.config(text="That save folder doesn't exist.")
+            self.cloud_state.config(text=T("That save folder doesn't exist."))
 
     def on_link(self):
         save, drive = self.cloud_save.get().strip(), self.cloud_drive.get().strip()
@@ -2668,7 +2884,8 @@ class App(tk.Tk):
                 APP_NAME, "That cloud folder looks like the top of a drive. Use a separate folder for each game."
                           "\n\nContinue anyway?", parent=self, icon="warning"):
             return
-        if not messagebox.askokcancel(APP_NAME, f"Close the game first.\n\nSaves in:\n{save}\n\nwill live in:\n{drive}",
+        if not messagebox.askokcancel(APP_NAME, T("Close the game first.\n\nSaves in:\n{save}\n\nwill live in:\n{drive}",
+                                                  save=save, drive=drive),
                                       parent=self):
             return
         self.settings.set("cloud_save", save)
@@ -2701,7 +2918,7 @@ class App(tk.Tk):
 
     # ------------------------------------------------------------ about page
     def _build_about_page(self):
-        page = self._page("about", "About", f"Version {APP_VERSION.lstrip('v')}  ·  {DATE_APP}")
+        page = self._page("about", "About", T("Version {v}", v=APP_VERSION.lstrip('v')) + f"  ·  {DATE_APP}")
         outer, c = card(page, padding=22)
         outer.pack(fill="x")
         top = tk.Frame(c, bg=C["card"])
@@ -2709,33 +2926,33 @@ class App(tk.Tk):
         try:
             img = tk.PhotoImage(file=resource_path("logo.png"))
             self._about_logo = img.subsample(max(1, img.height() // 84))
-            tk.Label(top, image=self._about_logo, bg=C["card"]).pack(side="left", padx=(0, 18))
+            tk.Label(top, image=self._about_logo, bg=C["card"]).pack(side=LEFT, padx=(0, 18))
         except Exception:
             pass
         t = tk.Frame(top, bg=C["card"])
-        t.pack(side="left", fill="x", expand=True)
-        tk.Label(t, text=APP_NAME, bg=C["card"], fg=C["text"], font=self.F(16, "bold")).pack(anchor="w")
-        tk.Label(t, text="A free app to find, back up, restore and cloud-sync PC game saves.",
-                 bg=C["card"], fg=C["muted"], font=self.F(10)).pack(anchor="w", pady=(2, 8))
+        t.pack(side=LEFT, fill="x", expand=True)
+        tk.Label(t, text=APP_NAME, bg=C["card"], fg=C["text"], font=self.F(16, "bold")).pack(anchor=W)
+        tk.Label(t, text=T("A free app to find, back up, restore and cloud-sync PC game saves."),
+                 bg=C["card"], fg=C["muted"], font=self.F(10)).pack(anchor=W, pady=(2, 8))
         r = tk.Frame(t, bg=C["card"])
-        r.pack(anchor="w")
-        tk.Label(r, text="By ilukezippo (BoYaqoub)  ·  Feedback: ", bg=C["card"], fg=C["text"],
-                 font=self.F(10)).pack(side="left")
-        link_label(r, "GitHub Issues", GITHUB_ISSUES_PAGE, C["card"], self.F(10)).pack(side="left")
+        r.pack(anchor=W)
+        tk.Label(r, text=T("By ilukezippo (BoYaqoub)  ·  Feedback: "), bg=C["card"], fg=C["text"],
+                 font=self.F(10)).pack(side=LEFT)
+        link_label(r, "GitHub Issues", GITHUB_ISSUES_PAGE, C["card"], self.F(10)).pack(side=LEFT)
         r2 = tk.Frame(t, bg=C["card"])
-        r2.pack(anchor="w", pady=(4, 0))
-        tk.Label(r2, text="More free apps by ilukezippo:  ", bg=C["card"], fg=C["text"],
-                 font=self.F(10)).pack(side="left")
-        link_label(r2, "ilukezippo.github.io", WEBSITE_URL, C["card"], self.F(10)).pack(side="left")
+        r2.pack(anchor=W, pady=(4, 0))
+        tk.Label(r2, text=T("More free apps by ilukezippo:  "), bg=C["card"], fg=C["text"],
+                 font=self.F(10)).pack(side=LEFT)
+        link_label(r2, "ilukezippo.github.io", WEBSITE_URL, C["card"], self.F(10)).pack(side=LEFT)
 
         btns = ttk.Frame(c, style="Card.TFrame")
         btns.pack(fill="x", pady=(18, 0))
-        ttk.Button(btns, text="Check for updates", style="Accent.TButton",
-                   command=self.manual_check_for_update).pack(side="left")
-        ttk.Button(btns, text="More apps", command=lambda: webbrowser.open(WEBSITE_URL)).pack(side="left", padx=(8, 0))
-        ttk.Button(btns, text="GitHub page", command=lambda: webbrowser.open(GITHUB_REPO_URL)).pack(side="left", padx=8)
-        ttk.Button(btns, text="Releases", command=lambda: webbrowser.open(GITHUB_RELEASES_PAGE)).pack(side="left")
-        ttk.Button(btns, text="Donate ❤", command=lambda: webbrowser.open(DONATE_PAGE)).pack(side="left", padx=8)
+        ttk.Button(btns, text=T("Check for updates"), style="Accent.TButton",
+                   command=self.manual_check_for_update).pack(side=LEFT)
+        ttk.Button(btns, text=T("More apps"), command=lambda: webbrowser.open(WEBSITE_URL)).pack(side=LEFT, padx=(8, 0))
+        ttk.Button(btns, text=T("GitHub page"), command=lambda: webbrowser.open(GITHUB_REPO_URL)).pack(side=LEFT, padx=8)
+        ttk.Button(btns, text=T("Releases"), command=lambda: webbrowser.open(GITHUB_RELEASES_PAGE)).pack(side=LEFT)
+        ttk.Button(btns, text=T("Donate ❤"), command=lambda: webbrowser.open(DONATE_PAGE)).pack(side=LEFT, padx=8)
 
         outer2, c2 = card(page, "Where save locations come from", padding=22)
         outer2.pack(fill="x", pady=(14, 0))
@@ -2746,11 +2963,11 @@ class App(tk.Tk):
                  "The app downloads it once and refreshes it weekly.", "https://github.com/mtkennerly/ludusavi-manifest")):
             row = tk.Frame(c2, bg=C["card"])
             row.pack(fill="x", pady=(10, 0))
-            tk.Label(row, text=text, bg=C["card"], fg=C["text"], font=self.F(10), justify="left",
-                     wraplength=720).pack(anchor="w")
-            link_label(row, url, url, C["card"], self.F(9)).pack(anchor="w")
-        tk.Label(c2, text=f"Settings and the game list are kept in {DATA_DIR}", bg=C["card"], fg=C["faint"],
-                 font=self.F(9)).pack(anchor="w", pady=(16, 0))
+            tk.Label(row, text=T(text), bg=C["card"], fg=C["text"], font=self.F(10), justify=JUST,
+                     wraplength=720).pack(anchor=W)
+            link_label(row, url, url, C["card"], self.F(9)).pack(anchor=W)
+        tk.Label(c2, text=T("Settings and the game list are kept in {path}", path=DATA_DIR), bg=C["card"], fg=C["faint"],
+                 font=self.F(9)).pack(anchor=W, pady=(16, 0))
 
     # --------------------------------------------------------- update check
     @staticmethod
@@ -2764,14 +2981,14 @@ class App(tk.Tk):
     def manual_check_for_update(self):
         def ok(tag):
             if tag and self._ver(tag) > self._ver(APP_VERSION):
-                if messagebox.askyesno(APP_NAME, f"Version {tag} is available.\n\nOpen the download page?",
+                if messagebox.askyesno(APP_NAME, T("Version {v} is available.\n\nOpen the download page?", v=tag),
                                        parent=self):
                     webbrowser.open(GITHUB_RELEASES_PAGE)
             else:
-                messagebox.showinfo(APP_NAME, f"You have the latest version ({APP_VERSION}).", parent=self)
+                messagebox.showinfo(APP_NAME, T("You have the latest version ({v}).", v=APP_VERSION), parent=self)
 
         self.run_async("Checking for updates…", self._latest_tag, ok,
-                       lambda e: messagebox.showerror(APP_NAME, f"Update check failed: {describe_net_error(e)}",
+                       lambda e: messagebox.showerror(APP_NAME, T("Update check failed: {err}", err=describe_net_error(e)),
                                                       parent=self))
 
     def check_latest_app_version_async(self):
@@ -2782,7 +2999,7 @@ class App(tk.Tk):
                 return
             if tag and self._ver(tag) > self._ver(APP_VERSION):
                 def ask():
-                    if messagebox.askyesno(APP_NAME, f"Version {tag} is available.\n\nOpen the download page?",
+                    if messagebox.askyesno(APP_NAME, T("Version {v} is available.\n\nOpen the download page?", v=tag),
                                            parent=self):
                         webbrowser.open(GITHUB_RELEASES_PAGE)
                 self.after(0, ask)
@@ -2798,7 +3015,7 @@ class ScanDialog(tk.Toplevel):
         self.app = app
         self.hits = sorted(hits, key=lambda h: h[0].lower())
         self.by_name = dict(self.hits)
-        self.title("Games found on this PC")
+        self.title(T("Games found on this PC"))
         self.configure(bg=C["bg"])
         self.transient(app)
         self.geometry(f"{px(800)}x{px(600)}+{app.winfo_rootx() + px(110)}+{app.winfo_rooty() + px(40)}")
@@ -2806,19 +3023,19 @@ class ScanDialog(tk.Toplevel):
 
         body = tk.Frame(self, bg=C["bg"])
         body.pack(fill="both", expand=True, padx=22, pady=18)
-        ttk.Label(body, text=f"{len(self.hits)} games with saves on this PC", font=app.F(15, "bold")).pack(anchor="w")
-        ttk.Label(body, text="Tick the games to back up. Each game gets its own ZIP. "
-                             "Double-click a game to open it on the Backup page.", style="Sub.TLabel",
-                  wraplength=px(720)).pack(anchor="w", pady=(2, 10))
+        ttk.Label(body, text=T("{n} games with saves on this PC", n=len(self.hits)), font=app.F(15, "bold")).pack(anchor=W)
+        ttk.Label(body, text=T("Tick the games to back up. Each game gets its own ZIP. "
+                             "Double-click a game to open it on the Backup page."), style="Sub.TLabel",
+                  wraplength=px(720)).pack(anchor=W, pady=(2, 10))
 
         tools = ttk.Frame(body)
         tools.pack(fill="x")
         self.filter = tk.StringVar()
         self.fe = ttk.Entry(tools, textvariable=self.filter)
-        self.fe.pack(side="left", fill="x", expand=True)
+        self.fe.pack(side=LEFT, fill="x", expand=True)
         app._placeholder(self.fe, "Filter…")
-        ttk.Button(tools, text="Select all", command=lambda: self.ct.check_all(True)).pack(side="left", padx=(8, 0))
-        ttk.Button(tools, text="Select none", command=lambda: self.ct.check_all(False)).pack(side="left", padx=(6, 0))
+        ttk.Button(tools, text=T("Select all"), command=lambda: self.ct.check_all(True)).pack(side=LEFT, padx=(8, 0))
+        ttk.Button(tools, text=T("Select none"), command=lambda: self.ct.check_all(False)).pack(side=LEFT, padx=(6, 0))
         self.filter.trace_add("write", lambda *a: self.fill())
 
         bar = ttk.Frame(body)
@@ -2828,11 +3045,11 @@ class ScanDialog(tk.Toplevel):
         self.ct.wrap.pack(fill="both", expand=True, pady=10)
         self.ct.tree.bind("<Double-1>", lambda e: self.open_one(e))
 
-        ttk.Button(bar, text="Close", command=self.destroy).pack(side="right")
-        self.go = ttk.Button(bar, text="Back up checked", style="Accent.TButton", command=self.backup_checked)
-        self.go.pack(side="right", padx=8, ipadx=8)
+        ttk.Button(bar, text=T("Close"), command=self.destroy).pack(side=RIGHT)
+        self.go = ttk.Button(bar, text=T("Back up checked"), style="Accent.TButton", command=self.backup_checked)
+        self.go.pack(side=RIGHT, padx=8, ipadx=8)
         self.info = ttk.Label(bar, text="", style="Muted.TLabel")
-        self.info.pack(side="left")
+        self.info.pack(side=LEFT)
         app.busy_widgets.append(self.go)
         self.bind("<Destroy>", lambda e: e.widget is self and self.go in app.busy_widgets
                   and app.busy_widgets.remove(self.go))
@@ -2874,8 +3091,9 @@ class ScanDialog(tk.Toplevel):
     def update_count(self):
         names = [n for n, _ in self.hits if n in self.ct.checked]
         total = sum(self.sizes.get(n, 0) for n in names)
-        self.info.config(text=f"{len(names)} of {len(self.hits)} checked  ·  {human_size(total)}")
-        self.go.config(text=f"Back up {len(names)} game(s)" if names else "Back up checked")
+        self.info.config(text=T("{n} of {total} checked", n=len(names), total=len(self.hits)) +
+                         f"  ·  {human_size(total)}")
+        self.go.config(text=T("Back up {n} game(s)", n=len(names)) if names else T("Back up checked"))
 
     def open_one(self, e):
         if self.ct.tree.identify_column(e.x) == "#0":
@@ -2888,16 +3106,202 @@ class ScanDialog(tk.Toplevel):
         self.app.set_game_text(name)
         self.app.found_game = name
         self.app._fill_paths(paths)
-        self.app.match_lbl.config(text=f"{name}  ·  {len(paths)} save location(s) on this PC")
+        self.app.match_lbl.config(text=f"{name}  ·  " + T("{n} save location(s) on this PC", n=len(paths)))
         self.app.show_page("backup")
         self.destroy()
 
     def backup_checked(self):
         names = [n for n, _ in self.hits if n in self.ct.checked]
         if not names:
-            self.info.config(text="Tick one or more games first.")
+            self.info.config(text=T("Tick one or more games first."))
             return
         self.app.backup_many([(n, self.by_name[n], (), "game") for n in names], parent=self)
+
+
+# -----------------------------------------------------------------------------
+# Arabic translation
+# -----------------------------------------------------------------------------
+AR.update({
+    # sidebar / general
+    "Games": "الألعاب", "Apps": "التطبيقات", "Restore": "الاستعادة", "Cloud Sync": "مزامنة سحابية",
+    "About": "حول", "Light": "فاتح", "Dark": "داكن", "GAME DATABASE": "قاعدة بيانات الألعاب",
+    "Loading…": "جارٍ التحميل…", "Updating…": "جارٍ التحديث…", "Update now": "حدّث الآن",
+    "Ready": "جاهز", "Error: {msg}": "خطأ: {msg}", "{n} files": "{n} ملف",
+    "Wait for the current task to finish.": "انتظر حتى تنتهي المهمة الحالية.",
+    "today": "اليوم", "yesterday": "أمس", "{n} days ago": "قبل {n} يوم",
+    "{n} games": "{n} لعبة", "Updated {when}": "آخر تحديث: {when}",
+    "Downloading game list…": "جارٍ تنزيل قائمة الألعاب…",
+    "Couldn't download the game list ({err}). Using PCGamingWiki directly.":
+        "تعذّر تنزيل قائمة الألعاب ({err}). سيتم استخدام PCGamingWiki مباشرة.",
+    "Game list unavailable, using PCGamingWiki directly": "قائمة الألعاب غير متاحة، سيتم استخدام PCGamingWiki مباشرة",
+    "Loading game list…": "جارٍ تحميل قائمة الألعاب…",
+    "PCGamingWiki suggestions failed: {err}": "فشلت اقتراحات PCGamingWiki: {err}",
+
+    # games page
+    "Back up a game": "نسخ احتياطي للعبة",
+    "Type a game's name, find where it keeps its saves, and zip them up.":
+        "اكتب اسم اللعبة، واعثر على مكان حفظها، واجمعها في ملف مضغوط.",
+    "Type a game name…   e.g. Hollow Knight": "اكتب اسم اللعبة…   مثال: Hollow Knight",
+    "Find saves": "ابحث عن الحفظ", "Scan my PC": "افحص جهازي",
+    "Suggestions appear as you type. Scan my PC finds every game with saves on this computer.":
+        "تظهر الاقتراحات أثناء الكتابة. «افحص جهازي» يعثر على كل لعبة لها ملفات حفظ على هذا الكمبيوتر.",
+    "Save locations": "أماكن الحفظ", "Location": "المكان", "Type": "النوع", "Files": "الملفات", "Size": "الحجم",
+    "Search for a game to see where its saves are.": "ابحث عن لعبة لترى أين تُحفظ ملفاتها.",
+    "Open": "فتح", "Add folder…": "إضافة مجلد…", "Add file…": "إضافة ملف…", "Remove": "إزالة",
+    "Backup folder": "مجلد النسخ الاحتياطي", "Browse…": "استعراض…", "Back up": "نسخ احتياطي",
+    "ACTIVITY": "النشاط", "Type a game name first.": "اكتب اسم اللعبة أولاً.",
+    "Ludusavi manifest": "قائمة Ludusavi", "source: {src}": "المصدر: {src}",
+    "{n} save location(s) on this PC": "{n} مكان حفظ على هذا الجهاز",
+    "Found {n} save location(s) for {name}": "تم العثور على {n} مكان حفظ لـ {name}",
+    "no saves found on this PC. If you know where they are, use Add folder…":
+        "لم يتم العثور على ملفات حفظ على هذا الجهاز. إن كنت تعرف مكانها فاستخدم «إضافة مجلد…»",
+    "No saves found. Is the game installed, and has it been played at least once?":
+        "لم يتم العثور على ملفات حفظ. هل اللعبة مثبتة، وهل لُعبت مرة واحدة على الأقل؟",
+    "Finding saves for {name}…": "جارٍ البحث عن ملفات حفظ {name}…",
+    "Folder": "مجلد", "File": "ملف", "Game": "لعبة", "App": "تطبيق",
+    "Choose a save folder": "اختر مجلد الحفظ", "Choose a save file": "اختر ملف الحفظ",
+    "Backing up {i}/{n}: {name}": "نسخ احتياطي {i}/{n}: {name}", "Backing up {name}": "نسخ احتياطي لـ {name}",
+    "{n} items": "{n} عناصر", "Backed up {what} ({n} files)": "تم النسخ الاحتياطي لـ {what} ({n} ملف)",
+    "Backed up {what} ({n} files) to:\n\n{where}\n\nShow it in Explorer?":
+        "تم النسخ الاحتياطي لـ {what} ({n} ملف) إلى:\n\n{where}\n\nهل تريد عرضه في المستكشف؟",
+    "Backing up {n} item(s)…": "جارٍ النسخ الاحتياطي لـ {n} عنصر…",
+    "The game list isn't ready yet. Try again in a moment.": "قائمة الألعاب ليست جاهزة بعد. حاول مرة أخرى بعد قليل.",
+    "Scanning your PC…": "جارٍ فحص جهازك…",
+    "{n} game(s) with saves so far": "{n} لعبة لها ملفات حفظ حتى الآن",
+    "Scan finished: {n} game(s) with saves on this PC": "اكتمل الفحص: {n} لعبة لها ملفات حفظ على هذا الجهاز",
+
+    # scan dialog
+    "Games found on this PC": "الألعاب الموجودة على هذا الجهاز",
+    "{n} games with saves on this PC": "{n} لعبة لها ملفات حفظ على هذا الجهاز",
+    "Tick the games to back up. Each game gets its own ZIP. Double-click a game to open it on the Backup page.":
+        "حدّد الألعاب التي تريد نسخها احتياطيًا. كل لعبة في ملف مضغوط مستقل. انقر نقرًا مزدوجًا على لعبة لفتحها في صفحة الألعاب.",
+    "Filter…": "تصفية…", "Locations": "الأماكن", "Close": "إغلاق",
+    "Select all": "تحديد الكل", "Select none": "إلغاء التحديد",
+    "{n} of {total} checked": "تم تحديد {n} من {total}",
+    "Back up {n} game(s)": "نسخ احتياطي لـ {n} لعبة", "Back up checked": "نسخ احتياطي للمحدد",
+    "Tick one or more games first.": "حدّد لعبة واحدة أو أكثر أولاً.",
+
+    # restore page
+    "Restore a backup": "استعادة نسخة احتياطية",
+    "Put saves back where they came from. Files about to be replaced are backed up first.":
+        "أعِد الملفات إلى أماكنها الأصلية. يتم نسخ الملفات التي سيتم استبدالها احتياطيًا أولاً.",
+    "Backups in your backup folder": "النسخ الاحتياطية في مجلدك", "Browse ZIP…": "اختيار ملف ZIP…",
+    "Refresh": "تحديث", "Filter by name…": "تصفية بالاسم…", "Name": "الاسم", "Created": "التاريخ",
+    "Show in Explorer": "عرض في المستكشف", "Reading backups…": "جارٍ قراءة النسخ الاحتياطية…",
+    "Select a backup to see where its files go.": "اختر نسخة احتياطية لترى أين ستُعاد ملفاتها.",
+    "No backups here yet. Make one on the Backup page, or use Browse ZIP… to pick one from somewhere else.":
+        "لا توجد نسخ احتياطية هنا بعد. أنشئ واحدة من صفحة الألعاب أو التطبيقات، أو استخدم «اختيار ملف ZIP…».",
+    "Restores to:": "تُستعاد إلى:", "… and {n} more": "… و{n} أخرى", "Registry: {key}": "السجل: {key}",
+    "Backup ZIP": "نسخة احتياطية ZIP", "Select a backup first.": "اختر نسخة احتياطية أولاً.",
+    "There's nothing to restore in this backup.": "لا يوجد ما يمكن استعادته في هذه النسخة.",
+    "Restore {n} file(s) for {name}?": "استعادة {n} ملف لـ {name}؟", "Restore {name}?": "استعادة {name}؟",
+    "Its registry settings are restored too.": "ستتم استعادة إعدادات السجل أيضًا.",
+    "{apps} is running. Quit it first, or it may overwrite what you restore.":
+        "{apps} يعمل الآن. أغلقه أولاً، وإلا فقد يكتب فوق ما تستعيده.",
+    "{n} file(s) already exist and will be replaced. Your current saves are backed up first, so you can go back.":
+        "{n} ملف موجود بالفعل وسيتم استبداله. سيتم نسخ ملفاتك الحالية احتياطيًا أولاً حتى تتمكن من الرجوع إليها.",
+    "Restoring {name}…": "جارٍ استعادة {name}…", "Restored {n} file(s) for {name}": "تمت استعادة {n} ملف لـ {name}",
+    "Your previous saves were kept in:": "تم الاحتفاظ بملفاتك السابقة في:",
+    "Restored {n} file(s).": "تمت استعادة {n} ملف.", "Checking backup…": "جارٍ فحص النسخة الاحتياطية…",
+
+    # apps page
+    "Back up apps": "نسخ احتياطي للتطبيقات",
+    "Settings and data of apps like Plex Media Server. Tick the ones to back up.":
+        "إعدادات وبيانات تطبيقات مثل Plex Media Server. حدّد ما تريد نسخه احتياطيًا.",
+    "Apps found on this PC": "التطبيقات على جهازك", "Remove custom app": "إزالة تطبيق",
+    "Add custom app…": "إضافة تطبيق…", "What's included": "ما الذي يُنسخ", "App ": "تطبيق",
+    "Custom: {paths}": "مخصص: {paths}", "registry": "السجل",
+    "{n} of {total} supported apps are on this PC. Missing one? Add custom app… lets you pick its folders.":
+        "{n} من {total} تطبيقًا مدعومًا موجود على هذا الجهاز. تطبيقك غير موجود؟ «إضافة تطبيق…» يتيح لك اختيار مجلداته.",
+    "Looking for apps…": "جارٍ البحث عن التطبيقات…", "{n} checked": "تم تحديد {n}",
+    "Back up {n} app(s)": "نسخ احتياطي لـ {n} تطبيق", "{name} backs up:": "يتم نسخ {name} من:",
+    "Left out:": "مستثنى:", "Name of the app:": "اسم التطبيق:",
+    "There's already an app called {name}.": "يوجد تطبيق باسم {name} بالفعل.",
+    "Choose a folder to back up for {name}": "اختر مجلدًا لنسخه احتياطيًا لـ {name}",
+    "Added:\n{path}\n\nAdd another folder for {name}?": "تمت الإضافة:\n{path}\n\nهل تريد إضافة مجلد آخر لـ {name}؟",
+    "Select a custom app in the list first. Built-in apps can't be removed.":
+        "اختر تطبيقًا مخصصًا من القائمة أولاً. لا يمكن إزالة التطبيقات المدمجة.",
+    "Remove {names} from the list?\n\nNothing on your PC or in your backups is deleted.":
+        "إزالة {names} من القائمة؟\n\nلن يُحذف أي شيء من جهازك أو من نسخك الاحتياطية.",
+    "Tick one or more apps first.": "حدّد تطبيقًا واحدًا أو أكثر أولاً.",
+    "{apps} is running.\n\nApps can change their database while it's being copied, which can leave a broken copy. "
+    "Quit it first for a safe backup (for Plex: right-click its tray icon, Exit).\n\nBack up anyway?":
+        "{apps} يعمل الآن.\n\nقد يغيّر التطبيق قاعدة بياناته أثناء النسخ، مما قد ينتج نسخة تالفة. أغلقه أولاً "
+        "لنسخة آمنة (في Plex: انقر بزر الفأرة الأيمن على أيقونته بجانب الساعة ثم Exit).\n\nهل تريد المتابعة على أي حال؟",
+    # app notes
+    "Library database, metadata, settings. Skips cache, codecs, logs and updates.":
+        "قاعدة بيانات المكتبة والبيانات الوصفية والإعدادات. بدون الذاكرة المؤقتة والترميزات والسجلات والتحديثات.",
+    "Database, metadata, plugins, settings.": "قاعدة البيانات والبيانات الوصفية والإضافات والإعدادات.",
+    "Database and settings.": "قاعدة البيانات والإعدادات.",
+    "Settings and your torrent list.": "الإعدادات وقائمة التورنت.",
+    "Scenes, profiles and settings.": "المشاهد والملفات الشخصية والإعدادات.",
+    "Settings, keybindings and snippets.": "الإعدادات واختصارات لوحة المفاتيح والمقتطفات.",
+    "Settings, themes and sessions.": "الإعدادات والسمات والجلسات.",
+    "settings.json.": "ملف settings.json.", "Your profile scripts.": "سكربتات ملفك الشخصي.",
+    "Saved sessions and host keys (registry).": "الجلسات المحفوظة ومفاتيح الخوادم (السجل).",
+    "Site Manager and settings.": "مدير المواقع والإعدادات.", "Presets and settings.": "الإعدادات المسبقة والإعدادات.",
+    "Settings and history (screenshots left out).": "الإعدادات والسجل (بدون لقطات الشاشة).",
+    "Settings, bookmarks and filters.": "الإعدادات والإشارات المرجعية والفلاتر.",
+    "Settings (registry).": "الإعدادات (السجل).", "Overclock and fan profiles.": "ملفات كسر السرعة والمراوح.",
+
+    # cloud page
+    "Keep a game's saves in a Google Drive, OneDrive or Dropbox folder, so all your PCs share them.":
+        "احفظ ملفات اللعبة في مجلد Google Drive أو OneDrive أو Dropbox لتشاركها جميع أجهزتك.",
+    "Game's save folder": "مجلد حفظ اللعبة", "Cloud folder for this game": "المجلد السحابي لهذه اللعبة",
+    "Use found saves": "استخدم الحفظ المكتشف", "Undo link": "إلغاء الربط", "Link to cloud": "اربط بالسحابة",
+    "How it works": "طريقة العمل",
+    "Install your cloud drive's desktop app and sign in, for example ": "ثبّت تطبيق التخزين السحابي وسجّل الدخول، مثل ",
+    "Google Drive for desktop": "Google Drive لسطح المكتب",
+    "Make a new, empty folder in it for this one game, for example My Drive\\PC Saves\\Elden Ring. Never use the top of the drive.":
+        "أنشئ مجلدًا جديدًا فارغًا لهذه اللعبة فقط، مثل My Drive\\PC Saves\\Elden Ring. لا تستخدم المجلد الرئيسي للتخزين.",
+    "Choose the game's save folder (Use found saves fills it in after Find saves) and the new cloud folder. Close the game, then click Link to cloud.":
+        "اختر مجلد حفظ اللعبة («استخدم الحفظ المكتشف» يملؤه بعد البحث) والمجلد السحابي الجديد. أغلق اللعبة ثم اضغط «اربط بالسحابة».",
+    "Your saves are copied into the cloud folder (newer files win, nothing is deleted), the original folder is kept as <folder>_backup, and the old path becomes a link into the cloud folder. The game keeps saving to the same place.":
+        "تُنسخ ملفاتك إلى المجلد السحابي (الأحدث يُعتمد ولا يُحذف شيء)، ويُحتفظ بالمجلد الأصلي باسم <folder>_backup، ويصبح المسار القديم رابطًا إلى المجلد السحابي. تواصل اللعبة الحفظ في المكان نفسه.",
+    "On your other PC, do the same with the same cloud folder. Newer saves already in the cloud are never overwritten by older local ones.":
+        "على جهازك الآخر، كرّر الخطوات مع المجلد السحابي نفسه. لن تُستبدل الملفات الأحدث في السحابة بملفات محلية أقدم.",
+    "Undo link removes the link, puts your folder back, and copies in anything newer from the cloud.":
+        "«إلغاء الربط» يزيل الرابط ويعيد مجلدك وينسخ إليه أي ملفات أحدث من السحابة.",
+    "Choose the game's save folder": "اختر مجلد حفظ اللعبة",
+    "Choose the cloud folder for this game": "اختر المجلد السحابي لهذه اللعبة",
+    "Use Find saves on the Backup page first.": "استخدم «ابحث عن الحفظ» في صفحة الألعاب أولاً.",
+    "Choose both folders to get started.": "اختر المجلدين للبدء.",
+    "Linked  →  {path}": "مرتبط  ←  {path}", "cloud folder": "المجلد السحابي", "Not linked yet.": "غير مرتبط بعد.",
+    "That save folder doesn't exist.": "مجلد الحفظ هذا غير موجود.",
+    "Choose the game's save folder (it must exist).": "اختر مجلد حفظ اللعبة (يجب أن يكون موجودًا).",
+    "Choose the cloud folder for this game (it must exist).": "اختر المجلد السحابي لهذه اللعبة (يجب أن يكون موجودًا).",
+    "That cloud folder looks like the top of a drive. Use a separate folder for each game.\n\nContinue anyway?":
+        "يبدو أن هذا المجلد هو المجلد الرئيسي للتخزين. استخدم مجلدًا منفصلًا لكل لعبة.\n\nهل تريد المتابعة على أي حال؟",
+    "Close the game first.\n\nSaves in:\n{save}\n\nwill live in:\n{drive}":
+        "أغلق اللعبة أولاً.\n\nملفات الحفظ في:\n{save}\n\nستُحفظ في:\n{drive}",
+    "This save folder is already linked to that cloud folder.": "مجلد الحفظ هذا مرتبط بالفعل بذلك المجلد السحابي.",
+    "Linked to the cloud folder": "تم الربط بالمجلد السحابي",
+    "Done. The game now saves into your cloud folder.": "تم. اللعبة تحفظ الآن في مجلدك السحابي.",
+    "Linking to the cloud folder…": "جارٍ الربط بالمجلد السحابي…",
+    "This save folder isn't linked to a cloud folder.": "مجلد الحفظ هذا غير مرتبط بمجلد سحابي.",
+    "Remove the link and put the save folder back?\n\nYour cloud files are not deleted.":
+        "إزالة الرابط وإعادة مجلد الحفظ؟\n\nلن تُحذف ملفاتك السحابية.",
+    "Link removed and save folder restored": "تمت إزالة الرابط واستعادة مجلد الحفظ",
+    "Removing the link…": "جارٍ إزالة الرابط…",
+
+    # about
+    "Version {v}": "الإصدار {v}",
+    "A free app to find, back up, restore and cloud-sync PC game saves.":
+        "تطبيق مجاني للعثور على ملفات حفظ ألعاب الكمبيوتر ونسخها احتياطيًا واستعادتها ومزامنتها سحابيًا.",
+    "By ilukezippo (BoYaqoub)  ·  Feedback: ": "بواسطة ilukezippo (BoYaqoub)  ·  الملاحظات: ",
+    "GitHub Issues": "GitHub Issues", "More free apps by ilukezippo:  ": "المزيد من التطبيقات المجانية من ilukezippo:  ",
+    "Check for updates": "التحقق من التحديثات", "More apps": "تطبيقات أخرى", "GitHub page": "صفحة GitHub",
+    "Releases": "الإصدارات", "Donate ❤": "تبرّع ❤",
+    "Where save locations come from": "مصدر أماكن الحفظ",
+    "PCGamingWiki, the community wiki that documents where PC games keep their saves.":
+        "PCGamingWiki: موسوعة مجتمعية توثّق أين تحفظ ألعاب الكمبيوتر ملفاتها.",
+    "The Ludusavi manifest by mtkennerly, which packs PCGamingWiki's save locations into one file. The app downloads it once and refreshes it weekly.":
+        "قائمة Ludusavi من mtkennerly، وهي تجمع أماكن الحفظ من PCGamingWiki في ملف واحد. يُنزّلها التطبيق مرة واحدة ويحدّثها أسبوعيًا.",
+    "Settings and the game list are kept in {path}": "تُحفظ الإعدادات وقائمة الألعاب في {path}",
+    "Version {v} is available.\n\nOpen the download page?": "الإصدار {v} متاح.\n\nهل تريد فتح صفحة التنزيل؟",
+    "You have the latest version ({v}).": "لديك أحدث إصدار ({v}).",
+    "Checking for updates…": "جارٍ التحقق من التحديثات…", "Update check failed: {err}": "فشل التحقق من التحديثات: {err}",
+})
 
 
 if __name__ == "__main__":
