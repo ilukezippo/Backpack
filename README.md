@@ -12,15 +12,15 @@
 </p>
 
 <p align="center">
-  <a href="../../releases/latest"><img src="https://img.shields.io/github/downloads/ilukezippo/PC_Savegame_Manager/total?label=downloads&color=2b8159" alt="Downloads"></a>
-  <a href="../../releases/latest"><img src="https://img.shields.io/github/v/release/ilukezippo/PC_Savegame_Manager?color=2b2c30" alt="Latest release"></a>
+  <a href="../../releases/latest"><img src="https://img.shields.io/github/downloads/ilukezippo/Backpack/total?label=downloads&color=2b8159" alt="Downloads"></a>
+  <a href="../../releases/latest"><img src="https://img.shields.io/github/v/release/ilukezippo/Backpack?color=2b2c30" alt="Latest release"></a>
   <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-2b2c30" alt="Windows 10 and 11">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-2b2c30" alt="MIT License"></a>
-  <a href="../../stargazers"><img src="https://img.shields.io/github/stars/ilukezippo/PC_Savegame_Manager?style=flat&color=2b8159" alt="GitHub stars"></a>
+  <a href="../../stargazers"><img src="https://img.shields.io/github/stars/ilukezippo/Backpack?style=flat&color=2b8159" alt="GitHub stars"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/ilukezippo/PC_Savegame_Manager/releases/latest/download/Backpack.exe"><img src="assets/download-button.svg" width="340" alt="Download Backpack for Windows"></a>
+  <a href="https://github.com/ilukezippo/Backpack/releases/latest/download/Backpack.exe"><img src="assets/download-button.svg" width="340" alt="Download Backpack for Windows"></a>
 </p>
 
 <p align="center">
@@ -107,7 +107,7 @@ Use a separate cloud folder for each game, and never the root of your drive.
 
 ## Install
 
-1. **[Download Backpack.exe](https://github.com/ilukezippo/PC_Savegame_Manager/releases/latest/download/Backpack.exe)** (the latest version), or pick a file on the [Releases](../../releases/latest) page.
+1. **[Download Backpack.exe](https://github.com/ilukezippo/Backpack/releases/latest/download/Backpack.exe)** (the latest version), or pick a file on the [Releases](../../releases/latest) page.
 2. Run it. It's portable: nothing is installed.
 
 > The app is not code-signed yet, so Windows may warn about it:
@@ -122,8 +122,8 @@ Use a separate cloud folder for each game, and never the root of your drive.
 You need Python 3.9 or newer. The app only uses the Python standard library.
 
 ```bat
-git clone https://github.com/ilukezippo/PC_Savegame_Manager.git
-cd PC_Savegame_Manager
+git clone https://github.com/ilukezippo/Backpack.git
+cd Backpack
 run.bat      :: starts the app
 build.bat    :: builds dist\Backpack.exe
 ```

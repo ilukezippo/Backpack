@@ -43,10 +43,10 @@ APP_VERSION = "v1.3"
 APP_TITLE = f"{APP_NAME} – {APP_TAGLINE}"
 DATE_APP = "2026/11/21"
 
-GITHUB_REPO_URL = "https://github.com/ilukezippo/PC_Savegame_Manager"
+GITHUB_REPO_URL = "https://github.com/ilukezippo/Backpack"
 GITHUB_RELEASES_PAGE = GITHUB_REPO_URL + "/releases"
 GITHUB_ISSUES_PAGE = GITHUB_REPO_URL + "/issues"
-GITHUB_API_LATEST = "https://api.github.com/repos/ilukezippo/PC_Savegame_Manager/releases/latest"
+GITHUB_API_LATEST = "https://api.github.com/repos/ilukezippo/Backpack/releases/latest"
 DONATE_PAGE = "https://buymeacoffee.com/ilukezippo"
 WEBSITE_URL = "https://ilukezippo.github.io/"
 
