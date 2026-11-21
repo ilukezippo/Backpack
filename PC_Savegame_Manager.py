@@ -13,6 +13,8 @@ import io
 import sys
 import json
 import glob
+import fnmatch
+import tempfile
 import stat
 import queue
 import shutil
@@ -29,7 +31,7 @@ from html.parser import HTMLParser
 
 import tkinter as tk
 import tkinter.font as tkfont
-from tkinter import ttk, filedialog, messagebox
+from tkinter import ttk, filedialog, messagebox, simpledialog
 
 # -----------------------------------------------------------------------------
 # App metadata
@@ -44,6 +46,7 @@ GITHUB_RELEASES_PAGE = GITHUB_REPO_URL + "/releases"
 GITHUB_ISSUES_PAGE = GITHUB_REPO_URL + "/issues"
 GITHUB_API_LATEST = "https://api.github.com/repos/ilukezippo/PC_Savegame_Manager/releases/latest"
 DONATE_PAGE = "https://buymeacoffee.com/ilukezippo"
+WEBSITE_URL = "https://ilukezippo.github.io/"
 
 PCGW_API = "https://www.pcgamingwiki.com/w/api.php"
 MANIFEST_URL = "https://raw.githubusercontent.com/mtkennerly/ludusavi-manifest/master/data/manifest.yaml"
@@ -754,18 +757,37 @@ def expand_pcgw_hint(h):
 # -----------------------------------------------------------------------------
 # File helpers
 # -----------------------------------------------------------------------------
-def path_size(p):
+def _excluded(rel, patterns):
+    """rel is a '/'-separated path inside the backed-up folder."""
+    r = rel.lower()
+    return any(fnmatch.fnmatchcase(r, pat.lower()) for pat in patterns)
+
+
+def walk_files(base, exclude=()):
+    """Yield (full path, relative '/' path) for files under base, skipping excluded folders/files."""
+    for root, dirs, files in os.walk(base):
+        rel_root = os.path.relpath(root, base).replace(os.sep, "/")
+        rel_root = "" if rel_root == "." else rel_root + "/"
+        if exclude:
+            dirs[:] = [d for d in dirs if not _excluded(rel_root + d, exclude)]
+        for f in files:
+            rel = rel_root + f
+            if exclude and _excluded(rel, exclude):
+                continue
+            yield os.path.join(root, f), rel
+
+
+def path_size(p, exclude=()):
     try:
         if os.path.isfile(p):
             return os.path.getsize(p), 1
         total = files = 0
-        for root, _dirs, fs in os.walk(p):
-            for f in fs:
-                try:
-                    total += os.path.getsize(os.path.join(root, f))
-                    files += 1
-                except OSError:
-                    pass
+        for full, _rel in walk_files(p, exclude):
+            try:
+                total += os.path.getsize(full)
+                files += 1
+            except OSError:
+                pass
         return total, files
     except OSError:
         return 0, 0
@@ -821,7 +843,16 @@ def junction_target(p):
 META_NAME = "__pcsm_paths.json"
 
 
-def make_backup(game_name, paths, backup_root, log, tag=""):
+# Already-compressed formats are stored as-is: much faster, same size
+_STORE_EXT = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".zip", ".7z", ".rar", ".gz", ".mp4", ".mkv",
+              ".mp3", ".m4a", ".ogg", ".bundle", ".dds", ".pak"}
+
+
+def make_backup(game_name, paths, backup_root, log, tag="", registry=(), kind="game", progress=None):
+    """
+    paths: list of str, or dicts {"path": str, "exclude": [patterns]}.
+    registry: registry keys (e.g. 'HKCU\\Software\\X') exported into the ZIP.
+    """
     ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     name = safe_name(game_name)
     out_dir = os.path.join(backup_root, name)
@@ -829,36 +860,49 @@ def make_backup(game_name, paths, backup_root, log, tag=""):
     zip_path = os.path.join(out_dir, f"{name}_{tag + '_' if tag else ''}{ts}.zip")
     log(f"Creating backup: {zip_path}")
 
-    records, count, skipped = [], 0, 0
+    records, regs, count, skipped, size = [], [], 0, 0, 0
+
+    def add(z, fpath, arc):
+        nonlocal count, skipped, size
+        try:
+            ctype = zipfile.ZIP_STORED if os.path.splitext(fpath)[1].lower() in _STORE_EXT else zipfile.ZIP_DEFLATED
+            z.write(fpath, arc, compress_type=ctype)
+            count += 1
+            size += os.path.getsize(fpath)
+            if progress and count % 200 == 0:
+                progress(count, size)
+        except Exception as e:
+            skipped += 1
+            log(f"Skipped {fpath}: {e}")
+
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as z:
-        for idx, base in enumerate(paths):
-            base = os.path.normpath(base)
+        for idx, item in enumerate(paths):
+            base = os.path.normpath(item["path"] if isinstance(item, dict) else item)
+            exclude = list(item.get("exclude", [])) if isinstance(item, dict) else []
             if os.path.isdir(base):
-                records.append({"index": idx, "type": "dir", "base": base})
-                for root, _dirs, files in os.walk(base):
-                    for f in files:
-                        fpath = os.path.join(root, f)
-                        rel = os.path.relpath(fpath, base).replace(os.sep, "/")
-                        try:
-                            z.write(fpath, f"{idx}/{rel}")
-                            count += 1
-                        except Exception as e:
-                            skipped += 1
-                            log(f"Skipped {fpath}: {e}")
+                rec = {"index": idx, "type": "dir", "base": base}
+                if exclude:
+                    rec["exclude"] = exclude
+                records.append(rec)
+                for fpath, rel in walk_files(base, exclude):
+                    add(z, fpath, f"{idx}/{rel}")
             elif os.path.isfile(base):
                 records.append({"index": idx, "type": "file", "base": base})
-                try:
-                    z.write(base, f"{idx}/{os.path.basename(base)}")
-                    count += 1
-                except Exception as e:
-                    skipped += 1
-                    log(f"Skipped {base}: {e}")
+                add(z, base, f"{idx}/{os.path.basename(base)}")
+        for i, key in enumerate(registry or ()):
+            data = reg_export(key)
+            if data is None:
+                continue
+            arc = f"__reg/{i}.reg"
+            z.writestr(arc, data)
+            regs.append({"key": key, "file": arc})
+            log(f"Saved registry settings: {key}")
         meta = {
-            "game": game_name, "paths": records, "created": datetime.datetime.now().isoformat(timespec="seconds"),
-            "app": APP_TITLE, "files": count,
+            "game": game_name, "kind": kind, "paths": records, "registry": regs,
+            "created": datetime.datetime.now().isoformat(timespec="seconds"), "app": APP_TITLE, "files": count,
         }
         z.writestr(META_NAME, json.dumps(meta, ensure_ascii=False, indent=2))
-    log(f"Backup complete: {count} file(s)" + (f", {skipped} skipped" if skipped else "") + ".")
+    log(f"Backup complete: {count:,} file(s), {human_size(size)}" + (f", {skipped} skipped" if skipped else "") + ".")
     return zip_path, count
 
 
@@ -874,7 +918,7 @@ def plan_restore(zip_path):
     """-> (meta, [(ZipInfo, destination)], [existing destinations])."""
     meta = read_backup_meta(zip_path)
     index_map = {p["index"]: p for p in meta.get("paths", [])}
-    if not index_map:
+    if not index_map and not meta.get("registry"):
         raise RuntimeError("The backup doesn't list any save locations.")
     items, existing = [], []
     with zipfile.ZipFile(zip_path, "r") as z:
@@ -903,9 +947,17 @@ def plan_restore(zip_path):
     return meta, items, existing
 
 
-def do_restore(zip_path, items):
+def do_restore(zip_path, items, meta=None, log=None):
     count = 0
     with zipfile.ZipFile(zip_path, "r") as z:
+        for reg in (meta or {}).get("registry", []):
+            try:
+                reg_import(z.read(reg["file"]))
+                if log:
+                    log(f"Restored registry settings: {reg['key']}")
+            except Exception as e:
+                if log:
+                    log(f"Couldn't restore registry settings {reg['key']}: {e}")
         for zi, dest in items:
             os.makedirs(os.path.dirname(dest), exist_ok=True)
             with z.open(zi) as src, open(dest, "wb") as dst:
@@ -932,11 +984,171 @@ def list_backups(backup_root):
                 continue
             game = meta.get("game") or os.path.basename(os.path.dirname(path))
             out.append({"path": path, "game": game, "size": st.st_size, "mtime": st.st_mtime,
-                        "files": meta.get("files")})
+                        "files": meta.get("files"), "kind": meta.get("kind", "game")})
         except OSError:
             pass
     out.sort(key=lambda b: b["mtime"], reverse=True)
     return out
+
+
+# -----------------------------------------------------------------------------
+# Registry export / import (app settings)
+# -----------------------------------------------------------------------------
+_HIVES = {"HKCU": "HKEY_CURRENT_USER", "HKEY_CURRENT_USER": "HKEY_CURRENT_USER",
+          "HKLM": "HKEY_LOCAL_MACHINE", "HKEY_LOCAL_MACHINE": "HKEY_LOCAL_MACHINE"}
+
+
+def _split_reg_key(key):
+    hive, _, sub = key.partition("\\")
+    return _HIVES.get(hive.upper()), sub
+
+
+def reg_key_exists(key):
+    if not IS_WINDOWS:
+        return False
+    hive, sub = _split_reg_key(key)
+    try:
+        import winreg
+        with winreg.OpenKey(getattr(winreg, hive), sub):
+            return True
+    except Exception:
+        return False
+
+
+def _run_hidden(args):
+    return subprocess.run(args, capture_output=True, text=True,
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+
+def reg_export(key):
+    """-> .reg file bytes, or None if the key doesn't exist."""
+    if not reg_key_exists(key):
+        return None
+    fd, tmp = tempfile.mkstemp(suffix=".reg")
+    os.close(fd)
+    try:
+        r = _run_hidden(["reg", "export", key, tmp, "/y"])
+        if r.returncode != 0:
+            raise RuntimeError((r.stderr or r.stdout).strip())
+        with open(tmp, "rb") as f:
+            return f.read()
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
+def reg_import(data):
+    fd, tmp = tempfile.mkstemp(suffix=".reg")
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    try:
+        r = _run_hidden(["reg", "import", tmp])
+        if r.returncode != 0:
+            raise RuntimeError((r.stderr or r.stdout).strip() or "reg import failed")
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
+def running_processes(names):
+    """Which of these .exe names are running right now."""
+    if not IS_WINDOWS or not names:
+        return []
+    try:
+        out = _run_hidden(["tasklist", "/fo", "csv", "/nh"]).stdout.lower()
+    except Exception:
+        return []
+    return [n for n in names if f'"{n.lower()}"' in out]
+
+
+# -----------------------------------------------------------------------------
+# Apps: settings and data of apps (Plex, Jellyfin, OBS…)
+# -----------------------------------------------------------------------------
+_COMMON_JUNK = ["logs", "log", "crashes", "crash reports", "crashdumps", "cache", "temp", "tmp"]
+
+APP_CATALOG = [
+    {"name": "Plex Media Server",
+     "paths": ["<winLocalAppData>/Plex Media Server"],
+     "reg_path": ("HKEY_CURRENT_USER", r"Software\Plex, Inc.\Plex Media Server", "LocalAppDataPath",
+                  "Plex Media Server"),
+     "exclude": ["Cache", "Codecs", "Crash Reports", "Diagnostics", "Logs", "Updates"],
+     "registry": [r"HKCU\Software\Plex, Inc.\Plex Media Server"],
+     "procs": ["Plex Media Server.exe"],
+     "note": "Library database, metadata, settings. Skips cache, codecs, logs and updates."},
+    {"name": "Jellyfin Server",
+     "paths": ["<winProgramData>/Jellyfin/Server", "<winLocalAppData>/jellyfin"],
+     "exclude": ["cache", "log", "logs", "transcodes", "data/transcodes"],
+     "procs": ["jellyfin.exe"], "note": "Database, metadata, plugins, settings."},
+    {"name": "Emby Server",
+     "paths": ["<winAppData>/Emby-Server"],
+     "exclude": ["cache", "logs", "transcoding-temp", "system/updates"],
+     "procs": ["EmbyServer.exe"], "note": "Database, metadata, plugins, settings."},
+    {"name": "Sonarr", "paths": ["<winProgramData>/Sonarr"], "exclude": ["logs", "UpdateLogs", "Sonarr.Update"],
+     "procs": ["Sonarr.exe"], "note": "Database and settings."},
+    {"name": "Radarr", "paths": ["<winProgramData>/Radarr"], "exclude": ["logs", "UpdateLogs", "Radarr.Update"],
+     "procs": ["Radarr.exe"], "note": "Database and settings."},
+    {"name": "Prowlarr", "paths": ["<winProgramData>/Prowlarr"], "exclude": ["logs", "UpdateLogs"],
+     "procs": ["Prowlarr.exe"], "note": "Database and settings."},
+    {"name": "qBittorrent", "paths": ["<winAppData>/qBittorrent", "<winLocalAppData>/qBittorrent"],
+     "exclude": ["logs"], "procs": ["qbittorrent.exe"], "note": "Settings and your torrent list."},
+    {"name": "OBS Studio", "paths": ["<winAppData>/obs-studio"],
+     "exclude": ["logs", "crashes", "updates", "profiler_data", "plugin_config/obs-browser/Cache",
+                 "plugin_config/obs-browser/Code Cache", "plugin_config/obs-browser/GPUCache"],
+     "procs": ["obs64.exe"], "note": "Scenes, profiles and settings."},
+    {"name": "Visual Studio Code (settings)", "paths": ["<winAppData>/Code/User"],
+     "exclude": ["workspaceStorage", "History", "globalStorage/*/cache*"],
+     "note": "Settings, keybindings and snippets."},
+    {"name": "Notepad++", "paths": ["<winAppData>/Notepad++"], "exclude": ["backup"],
+     "note": "Settings, themes and sessions."},
+    {"name": "Windows Terminal",
+     "paths": ["<winLocalAppData>/Packages/Microsoft.WindowsTerminal_8wekyb3d8bbwe/LocalState"],
+     "note": "settings.json."},
+    {"name": "PowerShell profiles", "paths": ["<winDocuments>/PowerShell", "<winDocuments>/WindowsPowerShell"],
+     "exclude": ["Modules"], "note": "Your profile scripts."},
+    {"name": "PuTTY", "paths": [], "registry": [r"HKCU\Software\SimonTatham\PuTTY"],
+     "note": "Saved sessions and host keys (registry)."},
+    {"name": "FileZilla", "paths": ["<winAppData>/FileZilla"], "note": "Site Manager and settings."},
+    {"name": "HandBrake", "paths": ["<winAppData>/HandBrake"], "exclude": ["logs"], "note": "Presets and settings."},
+    {"name": "ShareX", "paths": ["<winDocuments>/ShareX"], "exclude": ["Logs", "Backup", "Screenshots"],
+     "note": "Settings and history (screenshots left out)."},
+    {"name": "Everything (search)", "paths": ["<winAppData>/Everything"], "exclude": ["*.db"],
+     "note": "Settings, bookmarks and filters."},
+    {"name": "7-Zip", "paths": [], "registry": [r"HKCU\Software\7-Zip"], "note": "Settings (registry)."},
+    {"name": "MSI Afterburner", "paths": ["%ProgramFiles(x86)%/MSI Afterburner/Profiles"],
+     "note": "Overclock and fan profiles."},
+]
+
+
+def resolve_app(app, ctx=None):
+    """-> dict with existing paths (as backup items), registry keys that exist, procs, note."""
+    ctx = ctx or path_context()
+    items, seen = [], set()
+    cands = []
+    if app.get("reg_path"):
+        hive, key, val, suffix = app["reg_path"]
+        custom = _reg_values(hive, key, [val]).get(val)
+        if custom:
+            cands.append(os.path.join(custom, suffix) if suffix and os.path.basename(
+                os.path.normpath(custom)).lower() != suffix.lower() else custom)
+    for p in app.get("paths", []):
+        q = p
+        for k, v in ctx.fixed.items():
+            q = q.replace(k, v)
+        q = os.path.expandvars(q)
+        if "<" not in q and "%" not in q:
+            cands.append(q)
+    for c in cands:
+        c = os.path.normpath(os.path.abspath(c))
+        if os.path.exists(c) and c.lower() not in seen:
+            seen.add(c.lower())
+            items.append({"path": c, "exclude": list(app.get("exclude", []))})
+    regs = [k for k in app.get("registry", []) if reg_key_exists(k)]
+    return {"name": app["name"], "items": items, "registry": regs, "procs": app.get("procs", []),
+            "note": app.get("note", ""), "custom": app.get("custom", False)}
 
 
 # -----------------------------------------------------------------------------
@@ -1053,7 +1265,7 @@ def pick_icon_family(root):
 
 
 ICONS = {  # Segoe Fluent / MDL2 glyph, fallback text
-    "backup": ("\uE896", "⇩"), "restore": ("\uE777", "↺"), "cloud": ("\uE753", "☁"),
+    "backup": ("\uE896", "⇩"), "apps": ("\uE71D", "▦"), "restore": ("\uE777", "↺"), "cloud": ("\uE753", "☁"),
     "about": ("\uE946", "ⓘ"),
 }
 
@@ -1174,10 +1386,12 @@ def link_label(parent, text, url_or_cmd, bg, font):
     return lbl
 
 
-def make_tree(parent, columns, height=8, selectmode="extended"):
+def make_tree(parent, columns, height=8, selectmode="extended", check=False):
     wrap = tk.Frame(parent, bg=C["field"], highlightthickness=1, highlightbackground=C["border"])
-    tree = ttk.Treeview(wrap, columns=[c[0] for c in columns], show="headings", height=height,
-                        selectmode=selectmode)
+    tree = ttk.Treeview(wrap, columns=[c[0] for c in columns], show="tree headings" if check else "headings",
+                        height=height, selectmode=selectmode)
+    if check:
+        tree.column("#0", width=px(44), minwidth=px(44), stretch=False, anchor="center")
     for cid, title, width, stretch, anchor in columns:
         tree.heading(cid, text=title, anchor=anchor)
         tree.column(cid, width=px(width), stretch=stretch, anchor=anchor)
@@ -1187,6 +1401,112 @@ def make_tree(parent, columns, height=8, selectmode="extended"):
     tree.pack(side="left", fill="both", expand=True)
     tree.tag_configure("odd", background="#17181d")
     return wrap, tree
+
+
+_CHECK_IMGS = {}
+
+
+def check_images(root):
+    """Two drawn checkbox images (unchecked, checked), cached per Tk root."""
+    if _CHECK_IMGS:
+        return _CHECK_IMGS["off"], _CHECK_IMGS["on"]
+    n = max(14, px(16))
+    off = tk.PhotoImage(master=root, width=n, height=n)
+    on = tk.PhotoImage(master=root, width=n, height=n)
+    b = max(1, n // 14)
+    for img, edge in ((off, C["muted"]), (on, C["accent_hi"])):
+        img.put(edge, to=(1, 1, n - 1, 1 + b))
+        img.put(edge, to=(1, n - 1 - b, n - 1, n - 1))
+        img.put(edge, to=(1, 1, 1 + b, n - 1))
+        img.put(edge, to=(n - 1 - b, 1, n - 1, n - 1))
+    on.put(C["accent"], to=(1 + b, 1 + b, n - 1 - b, n - 1 - b))
+    pts = [(0.24, 0.52), (0.43, 0.71), (0.78, 0.31)]
+    t = max(2, n // 7)
+    for (x1, y1), (x2, y2) in zip(pts, pts[1:]):
+        steps = n * 3
+        for i in range(steps + 1):
+            x = int((x1 + (x2 - x1) * i / steps) * n)
+            y = int((y1 + (y2 - y1) * i / steps) * n)
+            on.put("white", to=(max(0, x - t // 2), max(0, y - t // 2), min(n, x + (t + 1) // 2),
+                                min(n, y + (t + 1) // 2)))
+    _CHECK_IMGS.update(off=off, on=on)
+    return off, on
+
+
+class CheckTree:
+    """A Treeview with a checkbox in front of every row.
+
+    Click the box (or press Space on selected rows) to tick it; click the box
+    column's header to tick or clear everything.
+    """
+
+    def __init__(self, parent, columns, height=10, on_change=None):
+        self.wrap, self.tree = make_tree(parent, columns, height, selectmode="extended", check=True)
+        self.off, self.on = check_images(parent.winfo_toplevel())
+        self.checked = set()
+        self.on_change = on_change
+        t = self.tree
+        t.heading("#0", image=self.off, command=self.toggle_all)
+        t.bind("<Button-1>", self._click)
+        t.bind("<space>", self._space)
+        t.bind("<Control-a>", lambda e: (t.selection_set(t.get_children()), "break")[1])
+
+    def clear(self):
+        self.tree.delete(*self.tree.get_children())
+
+    def insert(self, iid, values, tags=(), checked=False):
+        if checked:
+            self.checked.add(iid)
+        self.tree.insert("", "end", iid=iid, text="", values=values, tags=tags,
+                         image=self.on if iid in self.checked else self.off)
+
+    def set_checked(self, iid, on, notify=True):
+        if on:
+            self.checked.add(iid)
+        else:
+            self.checked.discard(iid)
+        if self.tree.exists(iid):
+            self.tree.item(iid, image=self.on if on else self.off)
+        if notify:
+            self._changed()
+
+    def visible(self):
+        return list(self.tree.get_children())
+
+    def checked_visible(self):
+        return [i for i in self.visible() if i in self.checked]
+
+    def check_all(self, on=True):
+        for iid in self.visible():
+            self.set_checked(iid, on, notify=False)
+        self._changed()
+
+    def toggle_all(self):
+        vis = self.visible()
+        self.check_all(not (vis and all(i in self.checked for i in vis)))
+
+    def _changed(self):
+        vis = self.visible()
+        self.tree.heading("#0", image=self.on if vis and all(i in self.checked for i in vis) else self.off)
+        if self.on_change:
+            self.on_change()
+
+    def _click(self, e):
+        if self.tree.identify_region(e.x, e.y) == "tree" or self.tree.identify_column(e.x) == "#0":
+            iid = self.tree.identify_row(e.y)
+            if iid:
+                self.set_checked(iid, iid not in self.checked)
+                return "break"
+        return None
+
+    def _space(self, _e):
+        sel = self.tree.selection()
+        if sel:
+            on = not all(i in self.checked for i in sel)
+            for iid in sel:
+                self.set_checked(iid, on, notify=False)
+            self._changed()
+        return "break"
 
 
 # -----------------------------------------------------------------------------
@@ -1356,6 +1676,7 @@ class App(tk.Tk):
         self.busy_widgets = []
         self.log_q = queue.Queue()
         self.current_page = None
+        self.apps_loaded = False
 
         self._build_layout()
         self.show_page("backup")
@@ -1479,8 +1800,8 @@ class App(tk.Tk):
         tk.Label(tb, text="Manager", bg=C["side"], fg=C["muted"], font=self.F(10)).pack(anchor="w")
 
         self.nav = {}
-        for key, label in (("backup", "Backup"), ("restore", "Restore"), ("cloud", "Cloud Sync"),
-                           ("about", "About")):
+        for key, label in (("backup", "Games"), ("apps", "Apps"), ("restore", "Restore"),
+                           ("cloud", "Cloud Sync"), ("about", "About")):
             self._nav_item(side, key, label)
 
         foot = tk.Frame(side, bg=C["side"])
@@ -1506,6 +1827,7 @@ class App(tk.Tk):
         self.page_host.pack(fill="both", expand=True, padx=28, pady=(22, 12))
 
         self._build_backup_page()
+        self._build_apps_page()
         self._build_restore_page()
         self._build_cloud_page()
         self._build_about_page()
@@ -1549,6 +1871,8 @@ class App(tk.Tk):
             self.ac.hide()
         if key == "restore":
             self.refresh_backups()
+        if key == "apps" and not self.apps_loaded:
+            self.refresh_apps()
         if key == "cloud":
             self._cloud_check()
 
@@ -1856,22 +2180,38 @@ class App(tk.Tk):
         if not self.found_paths:
             return
         game = self.found_game or self.game_text() or "Game"
+        self.backup_many([(game, list(self.found_paths), (), "game")])
+
+    def backup_many(self, jobs, parent=None):
+        """jobs: [(name, path items, registry keys, kind)] -> one ZIP each, with live progress."""
         root = self.backup_dir.get().strip() or DEFAULT_BACKUP_DIR
         self.settings.set("backup_dir", root)
-        paths = list(self.found_paths)
+        total = len(jobs)
 
         def work():
             os.makedirs(root, exist_ok=True)
-            return make_backup(game, paths, root, self.log)
+            made = []
+            for i, (name, items, regs, kind) in enumerate(jobs, 1):
+                label = f"{i}/{total}: {name}" if total > 1 else name
+                self.after(0, lambda l=label: self.status(f"Backing up {l}…"))
 
-        def ok(res):
-            zip_path, count = res
-            self.status(f"Backed up {count} file(s) for {game}", "ok")
-            if messagebox.askyesno(APP_NAME, f"Backup created ({count:,} files):\n\n{zip_path}\n\n"
-                                             "Show it in Explorer?", parent=self):
-                open_in_explorer(zip_path)
+                def prog(n, size, l=label):
+                    self.after(0, lambda: self.status(f"Backing up {l}  ·  {n:,} files, {human_size(size)}"))
 
-        self.run_async(f"Backing up {game}…", work, ok)
+                made.append(make_backup(name, items, root, self.log, registry=regs, kind=kind, progress=prog))
+            return made
+
+        def ok(made):
+            files = sum(c for _z, c in made)
+            where = made[0][0] if len(made) == 1 else root
+            what = jobs[0][0] if len(made) == 1 else f"{len(made)} items"
+            self.status(f"Backed up {what} ({files:,} files)", "ok")
+            owner = parent if parent is not None and parent.winfo_exists() else self
+            if messagebox.askyesno(APP_NAME, f"Backed up {what} ({files:,} files) to:\n\n{where}\n\n"
+                                             "Show it in Explorer?", parent=owner):
+                open_in_explorer(where)
+
+        self.run_async(f"Backing up {total} item(s)…" if total > 1 else f"Backing up {jobs[0][0]}…", work, ok)
 
     # ------------------------------------------------------------- scan PC
     def on_scan(self):
@@ -1917,12 +2257,12 @@ class App(tk.Tk):
         self.restore_filter = tk.StringVar()
         fe = ttk.Entry(c, textvariable=self.restore_filter)
         fe.pack(fill="x", pady=(10, 0))
-        self._placeholder(fe, "Filter by game…")
+        self._placeholder(fe, "Filter by name…")
         self.restore_filter_entry = fe
         self.restore_filter.trace_add("write", lambda *a: self._fill_backups())
 
         wrap, self.backups_tree = make_tree(c, [
-            ("game", "Game", 300, True, "w"), ("date", "Created", 160, False, "w"),
+            ("game", "Name", 300, True, "w"), ("kind", "Type", 70, False, "w"), ("date", "Created", 160, False, "w"),
             ("files", "Files", 70, False, "e"), ("size", "Size", 90, False, "e"),
         ], height=9, selectmode="browse")
         wrap.pack(fill="both", expand=True, pady=10)
@@ -1962,7 +2302,8 @@ class App(tk.Tk):
             if flt and flt not in b["game"].lower():
                 continue
             t.insert("", "end", iid=b["path"], tags=("odd",) if n % 2 else (), values=(
-                b["game"], datetime.datetime.fromtimestamp(b["mtime"]).strftime("%Y-%m-%d  %H:%M"),
+                b["game"], "App" if b.get("kind") == "app" else "Game",
+                datetime.datetime.fromtimestamp(b["mtime"]).strftime("%Y-%m-%d  %H:%M"),
                 "" if b["files"] is None else f"{b['files']:,}", human_size(b["size"])))
             n += 1
         self.restore_info.config(text="Select a backup to see where its files go." if n else
@@ -1983,10 +2324,13 @@ class App(tk.Tk):
         if not p:
             return
         try:
-            bases = [r["base"] for r in read_backup_meta(p).get("paths", [])]
+            meta = read_backup_meta(p)
+            bases = [r["base"] for r in meta.get("paths", [])]
             txt = "Restores to:\n" + "\n".join("  •  " + b for b in bases[:6])
             if len(bases) > 6:
                 txt += f"\n  … and {len(bases) - 6} more"
+            for reg in meta.get("registry", []):
+                txt += f"\n  •  Registry: {reg['key']}"
             self.restore_info.config(text=txt)
         except Exception as e:
             self.restore_info.config(text=str(e))
@@ -2018,10 +2362,16 @@ class App(tk.Tk):
         def ok(plan):
             meta, items, existing = plan
             game = meta.get("game", "this game")
-            if not items:
+            if not items and not meta.get("registry"):
                 messagebox.showinfo(APP_NAME, "There's nothing to restore in this backup.", parent=self)
                 return
-            msg = f"Restore {len(items):,} file(s) for {game}?"
+            msg = f"Restore {len(items):,} file(s) for {game}?" if items else f"Restore {game}?"
+            if meta.get("registry"):
+                msg += "\n\nIts registry settings are restored too."
+            app = next((a for a in APP_CATALOG if a["name"] == game), None)
+            running = running_processes(app.get("procs", [])) if app else []
+            if running:
+                msg += f"\n\n{', '.join(running)} is running. Quit it first, or it may overwrite what you restore."
             if existing:
                 msg += (f"\n\n{len(existing):,} file(s) already exist and will be replaced. "
                         "Your current saves are backed up first, so you can go back.")
@@ -2032,10 +2382,13 @@ class App(tk.Tk):
             def work():
                 safety = None
                 if existing:
-                    bases = [r["base"] for r in meta.get("paths", []) if os.path.exists(r["base"])]
+                    bases = [{"path": r["base"], "exclude": r.get("exclude", [])}
+                             for r in meta.get("paths", []) if os.path.exists(r["base"])]
                     if bases:
-                        safety, _ = make_backup(game, bases, root, self.log, tag="before-restore")
-                return do_restore(zp, items), safety
+                        safety, _ = make_backup(game, bases, root, self.log, tag="before-restore",
+                                                registry=[r["key"] for r in meta.get("registry", [])],
+                                                kind=meta.get("kind", "game"))
+                return do_restore(zp, items, meta, self.log), safety
 
             def done(res):
                 count, safety = res
@@ -2048,6 +2401,162 @@ class App(tk.Tk):
             self.run_async(f"Restoring {game}…", work, done)
 
         self.run_async("Checking backup…", lambda: plan_restore(zp), ok)
+
+    # ------------------------------------------------------------- apps page
+    def _build_apps_page(self):
+        page = self._page("apps", "Back up apps",
+                          "Settings and data of apps like Plex Media Server. Tick the ones to back up.")
+        outer, c = card(page, padding=(16, 14))
+        outer.pack(fill="both", expand=True)
+
+        top = ttk.Frame(c, style="Card.TFrame")
+        top.pack(fill="x")
+        ttk.Label(top, text="Apps found on this PC", style="CardTitle.TLabel").pack(side="left")
+        ttk.Button(top, text="Refresh", command=self.refresh_apps).pack(side="right")
+        ttk.Button(top, text="Remove custom app", command=self._remove_custom_app).pack(side="right", padx=6)
+        ttk.Button(top, text="Add custom app…", command=self._add_custom_app).pack(side="right")
+
+        bar = ttk.Frame(c, style="Card.TFrame")
+        bar.pack(side="bottom", fill="x", pady=(10, 0))
+        self.apps_info = ttk.Label(c, text="", style="CardMuted.TLabel", justify="left", wraplength=px(760))
+        self.apps_info.pack(side="bottom", anchor="w", fill="x")
+
+        self.apps_ct = CheckTree(c, [("app", "App", 230, False, "w"), ("what", "What's included", 380, True, "w"),
+                                     ("size", "Size", 90, False, "e")], height=9, on_change=self._apps_count)
+        self.apps_ct.wrap.pack(fill="both", expand=True, pady=10)
+        self.apps_ct.tree.bind("<<TreeviewSelect>>", lambda e: self._apps_details())
+        self.apps_ct.tree.bind("<Double-1>", lambda e: self._apps_open(e))
+
+        ttk.Button(bar, text="Select all", command=lambda: self.apps_ct.check_all(True)).pack(side="left")
+        ttk.Button(bar, text="Select none", command=lambda: self.apps_ct.check_all(False)).pack(side="left", padx=6)
+        self.apps_count_lbl = ttk.Label(bar, text="", style="CardMuted.TLabel")
+        self.apps_count_lbl.pack(side="left", padx=(8, 0))
+        self.apps_btn = ttk.Button(bar, text="Back up checked", style="Accent.TButton", command=self.on_backup_apps)
+        self.apps_btn.pack(side="right", ipadx=10)
+        self.busy_widgets.append(self.apps_btn)
+        self.apps = {}
+        self.app_sizes = {}
+
+    def _all_apps(self):
+        custom = [dict(a, custom=True) for a in self.settings.get("custom_apps", [])]
+        return APP_CATALOG + custom
+
+    def refresh_apps(self):
+        self.apps_loaded = True
+        catalog = self._all_apps()
+
+        def work():
+            ctx = path_context()
+            return [r for r in (resolve_app(a, ctx) for a in catalog) if r["items"] or r["registry"]]
+
+        def ok(found):
+            self.apps = {a["name"]: a for a in found}
+            self.app_sizes = {}
+            ct = self.apps_ct
+            keep = {n for n in ct.checked if n in self.apps}
+            ct.checked = keep
+            ct.clear()
+            for i, a in enumerate(found):
+                what = a["note"] or ", ".join(os.path.basename(it["path"]) for it in a["items"])
+                if a["custom"]:
+                    what = "Custom: " + "; ".join(it["path"] for it in a["items"])
+                ct.insert(a["name"], (a["name"], what, "…" if a["items"] else "registry"),
+                          tags=("odd",) if i % 2 else ())
+            ct._changed()
+            self.apps_info.config(text=f"{len(found)} of {len(catalog)} supported apps are on this PC. "
+                                       "Missing one? Add custom app… lets you pick its folders.")
+            threading.Thread(target=self._calc_app_sizes, args=(found,), daemon=True).start()
+
+        self.run_async("Looking for apps…", work, ok)
+
+    def _calc_app_sizes(self, found):
+        for a in found:
+            total = sum(path_size(it["path"], it["exclude"])[0] for it in a["items"])
+            self.app_sizes[a["name"]] = total
+
+            def apply(n=a["name"], t=total, has=bool(a["items"])):
+                if self.apps_ct.tree.exists(n) and has:
+                    self.apps_ct.tree.set(n, "size", human_size(t))
+                    self._apps_count()
+            self.after(0, apply)
+
+    def _apps_count(self):
+        names = [n for n in self.apps if n in self.apps_ct.checked]
+        total = sum(self.app_sizes.get(n, 0) for n in names)
+        self.apps_count_lbl.config(text=f"{len(names)} checked  ·  {human_size(total)}" if names else "")
+        self.apps_btn.config(text=f"Back up {len(names)} app(s)" if names else "Back up checked")
+
+    def _apps_details(self):
+        sel = self.apps_ct.tree.selection()
+        if not sel or sel[0] not in self.apps:
+            return
+        a = self.apps[sel[0]]
+        lines = [f"  •  {it['path']}" for it in a["items"]] + [f"  •  Registry: {k}" for k in a["registry"]]
+        skip = sorted({x for it in a["items"] for x in it["exclude"]})
+        txt = f"{a['name']} backs up:\n" + "\n".join(lines)
+        if skip:
+            txt += "\nLeft out: " + ", ".join(skip)
+        self.apps_info.config(text=txt)
+
+    def _apps_open(self, e):
+        if self.apps_ct.tree.identify_column(e.x) == "#0":
+            return
+        sel = self.apps_ct.tree.selection()
+        if sel and sel[0] in self.apps and self.apps[sel[0]]["items"]:
+            open_in_explorer(self.apps[sel[0]]["items"][0]["path"])
+
+    def _add_custom_app(self):
+        name = simpledialog.askstring(APP_NAME, "Name of the app:", parent=self)
+        if not name or not name.strip():
+            return
+        name = name.strip()
+        if any(a["name"].lower() == name.lower() for a in self._all_apps()):
+            messagebox.showerror(APP_NAME, f"There's already an app called {name}.", parent=self)
+            return
+        paths = []
+        while True:
+            d = filedialog.askdirectory(parent=self, title=f"Choose a folder to back up for {name}")
+            if not d:
+                break
+            paths.append(os.path.normpath(d))
+            if not messagebox.askyesno(APP_NAME, f"Added:\n{d}\n\nAdd another folder for {name}?", parent=self):
+                break
+        if not paths:
+            return
+        custom = self.settings.get("custom_apps", [])
+        custom.append({"name": name, "paths": paths})
+        self.settings.set("custom_apps", custom)
+        self.apps_ct.checked.add(name)
+        self.refresh_apps()
+
+    def _remove_custom_app(self):
+        sel = self.apps_ct.tree.selection()
+        custom = self.settings.get("custom_apps", [])
+        names = {a["name"] for a in custom}
+        pick = [n for n in sel if n in names]
+        if not pick:
+            messagebox.showinfo(APP_NAME, "Select a custom app in the list first. Built-in apps can't be removed.",
+                                parent=self)
+            return
+        if not messagebox.askyesno(APP_NAME, f"Remove {', '.join(pick)} from the list?\n\n"
+                                             "Nothing on your PC or in your backups is deleted.", parent=self):
+            return
+        self.settings.set("custom_apps", [a for a in custom if a["name"] not in pick])
+        self.refresh_apps()
+
+    def on_backup_apps(self):
+        names = [n for n in self.apps if n in self.apps_ct.checked]
+        if not names:
+            self.status("Tick one or more apps first.", "warn")
+            return
+        running = running_processes([p for n in names for p in self.apps[n]["procs"]])
+        if running and not messagebox.askyesno(
+                APP_NAME, f"{', '.join(running)} is running.\n\nApps can change their database while it's "
+                          "being copied, which can leave a broken copy. Quit it first for a safe backup "
+                          "(for Plex: right-click its tray icon, Exit).\n\nBack up anyway?",
+                parent=self, icon="warning"):
+            return
+        self.backup_many([(n, self.apps[n]["items"], self.apps[n]["registry"], "app") for n in names])
 
     # ------------------------------------------------------------ cloud page
     def _build_cloud_page(self):
@@ -2213,11 +2722,17 @@ class App(tk.Tk):
         tk.Label(r, text="By ilukezippo (BoYaqoub)  ·  Feedback: ", bg=C["card"], fg=C["text"],
                  font=self.F(10)).pack(side="left")
         link_label(r, "GitHub Issues", GITHUB_ISSUES_PAGE, C["card"], self.F(10)).pack(side="left")
+        r2 = tk.Frame(t, bg=C["card"])
+        r2.pack(anchor="w", pady=(4, 0))
+        tk.Label(r2, text="More free apps by ilukezippo:  ", bg=C["card"], fg=C["text"],
+                 font=self.F(10)).pack(side="left")
+        link_label(r2, "ilukezippo.github.io", WEBSITE_URL, C["card"], self.F(10)).pack(side="left")
 
         btns = ttk.Frame(c, style="Card.TFrame")
         btns.pack(fill="x", pady=(18, 0))
         ttk.Button(btns, text="Check for updates", style="Accent.TButton",
                    command=self.manual_check_for_update).pack(side="left")
+        ttk.Button(btns, text="More apps", command=lambda: webbrowser.open(WEBSITE_URL)).pack(side="left", padx=(8, 0))
         ttk.Button(btns, text="GitHub page", command=lambda: webbrowser.open(GITHUB_REPO_URL)).pack(side="left", padx=8)
         ttk.Button(btns, text="Releases", command=lambda: webbrowser.open(GITHUB_RELEASES_PAGE)).pack(side="left")
         ttk.Button(btns, text="Donate ❤", command=lambda: webbrowser.open(DONATE_PAGE)).pack(side="left", padx=8)
@@ -2276,7 +2791,7 @@ class App(tk.Tk):
 
 
 class ScanDialog(tk.Toplevel):
-    """Games with saves on this PC; back up several at once."""
+    """Games with saves on this PC, with checkboxes to back up many at once."""
 
     def __init__(self, app, hits):
         super().__init__(app)
@@ -2286,30 +2801,35 @@ class ScanDialog(tk.Toplevel):
         self.title("Games found on this PC")
         self.configure(bg=C["bg"])
         self.transient(app)
-        self.geometry(f"{px(780)}x{px(580)}+{app.winfo_rootx() + px(120)}+{app.winfo_rooty() + px(50)}")
-        self.minsize(px(600), px(420))
+        self.geometry(f"{px(800)}x{px(600)}+{app.winfo_rootx() + px(110)}+{app.winfo_rooty() + px(40)}")
+        self.minsize(px(620), px(440))
 
         body = tk.Frame(self, bg=C["bg"])
         body.pack(fill="both", expand=True, padx=22, pady=18)
         ttk.Label(body, text=f"{len(self.hits)} games with saves on this PC", font=app.F(15, "bold")).pack(anchor="w")
-        ttk.Label(body, text="Select games to back up together (Ctrl+A selects all). "
+        ttk.Label(body, text="Tick the games to back up. Each game gets its own ZIP. "
                              "Double-click a game to open it on the Backup page.", style="Sub.TLabel",
-                  wraplength=px(700)).pack(anchor="w", pady=(2, 10))
+                  wraplength=px(720)).pack(anchor="w", pady=(2, 10))
+
+        tools = ttk.Frame(body)
+        tools.pack(fill="x")
         self.filter = tk.StringVar()
-        self.fe = ttk.Entry(body, textvariable=self.filter)
-        self.fe.pack(fill="x")
+        self.fe = ttk.Entry(tools, textvariable=self.filter)
+        self.fe.pack(side="left", fill="x", expand=True)
         app._placeholder(self.fe, "Filter…")
+        ttk.Button(tools, text="Select all", command=lambda: self.ct.check_all(True)).pack(side="left", padx=(8, 0))
+        ttk.Button(tools, text="Select none", command=lambda: self.ct.check_all(False)).pack(side="left", padx=(6, 0))
         self.filter.trace_add("write", lambda *a: self.fill())
 
         bar = ttk.Frame(body)
         bar.pack(side="bottom", fill="x")
-        wrap, self.tree = make_tree(body, [("game", "Game", 440, True, "w"), ("where", "Locations", 90, False, "e"),
-                                           ("size", "Size", 100, False, "e")], height=12)
-        wrap.pack(fill="both", expand=True, pady=10)
-        self.tree.bind("<Double-1>", lambda e: self.open_one())
-        self.tree.bind("<Control-a>", lambda e: (self.tree.selection_set(self.tree.get_children()), "break")[1])
+        self.ct = CheckTree(body, [("game", "Game", 440, True, "w"), ("where", "Locations", 90, False, "e"),
+                                   ("size", "Size", 100, False, "e")], height=12, on_change=self.update_count)
+        self.ct.wrap.pack(fill="both", expand=True, pady=10)
+        self.ct.tree.bind("<Double-1>", lambda e: self.open_one(e))
+
         ttk.Button(bar, text="Close", command=self.destroy).pack(side="right")
-        self.go = ttk.Button(bar, text="Back up selected", style="Accent.TButton", command=self.backup_selected)
+        self.go = ttk.Button(bar, text="Back up checked", style="Accent.TButton", command=self.backup_checked)
         self.go.pack(side="right", padx=8, ipadx=8)
         self.info = ttk.Label(bar, text="", style="Muted.TLabel")
         self.info.pack(side="left")
@@ -2318,6 +2838,8 @@ class ScanDialog(tk.Toplevel):
                   and app.busy_widgets.remove(self.go))
 
         self.sizes = {}
+        for name, _ in self.hits:          # everything ticked to start with
+            self.ct.checked.add(name)
         self.fill()
         dark_title_bar(self)
         threading.Thread(target=self._calc_sizes, daemon=True).start()
@@ -2326,25 +2848,39 @@ class ScanDialog(tk.Toplevel):
         for name, paths in self.hits:
             total = sum(path_size(p)[0] for p in paths)
             self.sizes[name] = total
+
+            def apply(n=name, t=total):
+                if self.winfo_exists() and self.ct.tree.exists(n):
+                    self.ct.tree.set(n, "size", human_size(t))
+                    self.update_count()
             try:
-                self.after(0, lambda n=name, t=total: self.tree.exists(n) and self.tree.set(n, "size", human_size(t)))
+                self.after(0, apply)
             except Exception:
                 return
 
     def fill(self):
         flt = self.app.entry_value(self.fe).lower()
-        self.tree.delete(*self.tree.get_children())
+        self.ct.clear()
         n = 0
         for name, paths in self.hits:
             if flt and flt not in name.lower():
                 continue
             sz = self.sizes.get(name)
-            self.tree.insert("", "end", iid=name, tags=("odd",) if n % 2 else (),
-                             values=(name, len(paths), human_size(sz) if sz is not None else "…"))
+            self.ct.insert(name, (name, len(paths), human_size(sz) if sz is not None else "…"),
+                           tags=("odd",) if n % 2 else ())
             n += 1
+        self.ct._changed()
 
-    def open_one(self):
-        sel = self.tree.selection()
+    def update_count(self):
+        names = [n for n, _ in self.hits if n in self.ct.checked]
+        total = sum(self.sizes.get(n, 0) for n in names)
+        self.info.config(text=f"{len(names)} of {len(self.hits)} checked  ·  {human_size(total)}")
+        self.go.config(text=f"Back up {len(names)} game(s)" if names else "Back up checked")
+
+    def open_one(self, e):
+        if self.ct.tree.identify_column(e.x) == "#0":
+            return
+        sel = self.ct.tree.selection()
         if not sel:
             return
         name = sel[0]
@@ -2356,29 +2892,12 @@ class ScanDialog(tk.Toplevel):
         self.app.show_page("backup")
         self.destroy()
 
-    def backup_selected(self):
-        sel = list(self.tree.selection())
-        if not sel:
-            self.info.config(text="Select one or more games first.")
+    def backup_checked(self):
+        names = [n for n, _ in self.hits if n in self.ct.checked]
+        if not names:
+            self.info.config(text="Tick one or more games first.")
             return
-        root = self.app.backup_dir.get().strip() or DEFAULT_BACKUP_DIR
-        app = self.app
-
-        def work():
-            os.makedirs(root, exist_ok=True)
-            made = []
-            for i, name in enumerate(sel, 1):
-                app.after(0, lambda i=i, name=name: app.status(f"Backing up {i}/{len(sel)}: {name}"))
-                made.append(make_backup(name, self.by_name[name], root, app.log)[0])
-            return made
-
-        def ok(made):
-            app.status(f"Backed up {len(made)} game(s)", "ok")
-            if messagebox.askyesno(APP_NAME, f"Backed up {len(made)} game(s) to:\n{root}\n\nOpen the folder?",
-                                   parent=self if self.winfo_exists() else app):
-                open_in_explorer(root)
-
-        app.run_async(f"Backing up {len(sel)} game(s)…", work, ok)
+        self.app.backup_many([(n, self.by_name[n], (), "game") for n in names], parent=self)
 
 
 if __name__ == "__main__":

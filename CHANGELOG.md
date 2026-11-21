@@ -5,7 +5,10 @@
 - **Fixed:** game suggestions stopped appearing. The app's requests to PCGamingWiki used Python's default identity, which commonly gets blocked, and the error was hidden. Suggestions now come from a game list stored on your PC: instant, and they work offline
 - Save locations for 22,000+ games from the Ludusavi manifest (PCGamingWiki's save data in one file), with PCGamingWiki itself as a fallback
 - Finds saves inside game install folders (Steam, Epic, GOG and Xbox libraries), in Steam `userdata`, and in Documents moved to OneDrive
-- **Scan my PC**: lists every game with saves on your PC and backs up the ones you pick in one go
+- **Scan my PC**: lists every game with saves on your PC with checkboxes, so you can back up many games in one go
+- **Apps** page: back up the settings and data of apps like Plex Media Server (library database, metadata and its registry settings), Jellyfin, Emby, Sonarr, Radarr, Prowlarr, qBittorrent, OBS Studio, VS Code, Notepad++, Windows Terminal, PuTTY, FileZilla, HandBrake, ShareX and more. Caches and logs are left out. Add any other app with **Add custom app…**
+- Backups show live progress, and already-compressed files (images, videos, archives) are stored as-is so big backups are faster
+- **About** links to more free apps at ilukezippo.github.io
 - Suggestions understand abbreviations like `gta 5` and `rdr2`
 - New modern dark design with a sidebar, sharp on high-DPI screens, with a dark title bar on Windows 11
 - **Restore** lists your backups, shows where each one restores to, and backs up your current saves before overwriting anything

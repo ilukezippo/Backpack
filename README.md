@@ -57,7 +57,13 @@ It works for Steam, Epic, GOG and other store games, games without a launcher, a
 
 **Back up everything**
 
-Click **Scan my PC**. The app checks every game it knows about and lists the ones with saves on your PC. Select the games you want (Ctrl+A for all) and click **Back up selected**. Handy before reinstalling Windows.
+Click **Scan my PC**. The app checks every game it knows about and lists the ones with saves on your PC, all ticked. Untick any you don't want and click **Back up**. Each game gets its own ZIP. Handy before reinstalling Windows.
+
+**Back up apps**
+
+Open **Apps** to back up the settings and data of apps like **Plex Media Server**. Tick the apps and click **Back up**. For Plex that's the library database, metadata, settings and its registry settings, without the cache, codecs and logs (quit Plex first for a safe copy of its database). Use **Add custom app…** to back up the folders of any other app. App backups restore from the **Restore** page like game backups, registry settings included.
+
+Supported apps: Plex Media Server, Jellyfin, Emby, Sonarr, Radarr, Prowlarr, qBittorrent, OBS Studio, VS Code settings, Notepad++, Windows Terminal, PowerShell profiles, PuTTY, FileZilla, HandBrake, ShareX, Everything, 7-Zip and MSI Afterburner profiles.
 
 You get a ZIP named after the game and the time, like `Hollow Knight_20251212_183005.zip`. Back up as often as you like: older backups are never overwritten.
 
@@ -86,7 +92,8 @@ Use a separate cloud folder for each game, and never the root of your drive.
 
 - **Finds save locations for you** for 22,000+ games, including `Documents` (even when moved to OneDrive), `Saved Games`, `AppData`, Steam `userdata`, and folders inside the game's install folder (Steam, Epic, GOG and Xbox libraries are detected)
 - **Instant suggestions** as you type, offline, with abbreviations (`gta 5`, `rdr2`)
-- **Scan my PC** to find every game with saves and back them all up at once
+- **Scan my PC** to find every game with saves and back up the ones you tick in one go
+- **App backups** for Plex Media Server and other apps, including their registry settings, plus your own custom apps
 - **Timestamped ZIP backups**, with several save folders or single save files per game
 - **Restore list** of all your backups, with a safety backup before anything is overwritten
 - **Cloud sync** across PCs with Google Drive, OneDrive or Dropbox, with undo
@@ -132,6 +139,7 @@ assets/, shots/          pictures for this page
 - Game names and save locations come from the [Ludusavi manifest](https://github.com/mtkennerly/ludusavi-manifest), which packs [PCGamingWiki](https://www.pcgamingwiki.com)'s save data into one file. The app downloads it from GitHub on first start (about 18 MB), keeps a compact copy, and checks for changes once a week. If a game isn't in it, the app asks the PCGamingWiki API directly.
 - Paths like `<winDocuments>` or `<base>` (the game's install folder) are turned into real folders on your PC, and only the ones that exist are shown.
 - Each backup ZIP has a small `__pcsm_paths.json` file inside that records where every file came from, so a restore can put them back. Backups from older versions still restore.
+- App backups also export the app's registry keys (`reg export`) into the ZIP, and a restore imports them back.
 - Cloud sync uses a Windows directory junction (`mklink /J`).
 - Settings and the game list are kept in `%LOCALAPPDATA%\PC Savegame Manager`. See the [privacy policy](PRIVACY.md).
 
@@ -142,6 +150,10 @@ assets/, shots/          pictures for this page
 - Games that keep saves only in Steam Cloud or another cloud service may have nothing on disk to back up.
 - Close the game before you back up or restore.
 - Windows only.
+
+## More apps
+
+More free apps by ilukezippo: **[ilukezippo.github.io](https://ilukezippo.github.io/)**
 
 ## License
 

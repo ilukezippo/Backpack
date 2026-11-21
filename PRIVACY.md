@@ -11,5 +11,6 @@ It goes online for three things only:
 Everything else stays on your PC:
 
 - Your backups are ZIP files in the backup folder you choose (by default `%USERPROFILE%\GameSaveBackups`).
-- Settings (your backup folder and cloud sync folders) and the game list are kept in `%LOCALAPPDATA%\PC Savegame Manager`.
+- App backups can include the app's own registry settings (for example Plex Media Server's), saved inside the ZIP on your PC.
+- Settings (your backup folder, cloud sync folders and custom apps) and the game list are kept in `%LOCALAPPDATA%\PC Savegame Manager`.
 - Cloud sync works through the cloud drive app you install yourself (Google Drive, OneDrive, Dropbox…). PC Savegame Manager only creates a folder link on your PC; it never signs in to your cloud account or talks to its servers.
