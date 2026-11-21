@@ -57,7 +57,7 @@ It works for Steam, Epic, GOG and other store games, games without a launcher, a
 
 **Back up everything**
 
-Click **Scan my PC**. The app checks every game it knows about and lists the ones with saves on your PC, all ticked. Untick any you don't want and click **Back up**. Each game gets its own ZIP. Handy before reinstalling Windows.
+Click **Scan my PC**. The app checks every game it knows about and lists the ones with saves on your PC, all ticked. Each game shows whether its saves are already synced by Steam Cloud on this PC, which stores support cloud saves for it, or whether it has no cloud backup at all (so a local backup matters most). Untick any you don't want (or click **Untick Steam Cloud games**) and click **Back up**. Each game gets its own ZIP. Handy before reinstalling Windows.
 
 **Back up apps**
 

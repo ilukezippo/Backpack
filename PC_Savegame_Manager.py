@@ -52,7 +52,7 @@ WEBSITE_URL = "https://ilukezippo.github.io/"
 PCGW_API = "https://www.pcgamingwiki.com/w/api.php"
 MANIFEST_URL = "https://raw.githubusercontent.com/mtkennerly/ludusavi-manifest/master/data/manifest.yaml"
 MANIFEST_MAX_AGE_DAYS = 7
-INDEX_FORMAT = 1
+INDEX_FORMAT = 2   # 2: adds cloud-save stores ("c") and Steam app id ("s")
 
 # A real User-Agent. Requests with Python's default "Python-urllib/x.y"
 # are commonly rejected (HTTP 403), which is what broke the suggestions.
@@ -301,7 +301,7 @@ def parse_manifest(lines):
         if ind == 2:
             flush_path()
             key, val = _split_yaml_key(s)
-            section = key if key in ("files", "installDir") else None
+            section = key if key in ("files", "installDir", "cloud", "steam") else None
             if key == "alias" and val:
                 aliases[name] = _yaml_scalar(val)
             continue
@@ -309,6 +309,16 @@ def parse_manifest(lines):
         if section == "installDir":
             if ind == 4:
                 game["d"].append(_split_yaml_key(s)[0])
+        elif section == "cloud":
+            if ind == 4:
+                k, v = _split_yaml_key(s)
+                if _yaml_scalar(v) == "true":
+                    game.setdefault("c", []).append(k)
+        elif section == "steam":
+            if ind == 4:
+                k, v = _split_yaml_key(s)
+                if k == "id" and _yaml_scalar(v).isdigit():
+                    game["s"] = int(_yaml_scalar(v))
         elif section == "files":
             if ind == 4:
                 flush_path()
@@ -726,6 +736,38 @@ def find_saves_in_manifest(entry, ctx=None, include_config=True):
             checked += 1
             found.extend(_probe(concrete))
     return collapse_nested(found), checked
+
+
+CLOUD_STORE_NAMES = {"steam": "Steam", "gog": "GOG", "epic": "Epic", "origin": "EA", "uplay": "Ubisoft"}
+
+
+def steam_cloud_dirs(ctx):
+    """{app id: True} for every game with Steam Cloud data cached on this PC (userdata/<user>/<appid>/remotecache.vdf)."""
+    if getattr(ctx, "_steam_cloud", None) is None:
+        active = set()
+        for root in ctx.steam_roots:
+            for vdf in glob.glob(os.path.join(root, "userdata", "*", "*", "remotecache.vdf")):
+                appid = os.path.basename(os.path.dirname(vdf))
+                if appid.isdigit():
+                    active.add(int(appid))
+        ctx._steam_cloud = active
+    return ctx._steam_cloud
+
+
+def cloud_status(entry, ctx=None):
+    """
+    -> ("active", "Steam")  Steam is syncing this game's saves on this PC
+       ("supported", "Steam, GOG Galaxy")  the game supports cloud saves on these stores
+       ("none", "")  no cloud saves known
+    """
+    ctx = ctx or path_context()
+    stores = entry.get("c", [])
+    if entry.get("s") and entry["s"] in steam_cloud_dirs(ctx):
+        return "active", "Steam"
+    if stores:
+        order = sorted(stores, key=lambda st: (st != "steam", st))   # Steam first
+        return "supported", ", ".join(CLOUD_STORE_NAMES.get(st, st.title()) for st in order)
+    return "none", ""
 
 
 # -----------------------------------------------------------------------------
@@ -2428,21 +2470,23 @@ class App(tk.Tk):
 
         def work():
             ctx = path_context(refresh=True)
-            hits = []
+            hits, clouds = [], {}
             for i, (name, entry) in enumerate(index.games.items()):
                 found, _ = find_saves_in_manifest(entry, ctx, include_config=False)
                 if found:
                     hits.append((name, found))
+                    clouds[name] = cloud_status(entry, ctx)
                 if i % 200 == 0:
                     pct, n = i * 100 / total, len(hits)
                     self.after(0, lambda pct=pct, n=n: (self.set_progress(pct), self.status(
                         T("Scanning your PC…") + f"  {pct:.0f}%  ·  " + T("{n} game(s) with saves so far", n=n))))
-            return hits
+            return hits, clouds
 
-        def ok(hits):
+        def ok(res):
+            hits, clouds = res
             self.log(f"Scan finished: saves found for {len(hits)} game(s).")
             self.status(T("Scan finished: {n} game(s) with saves on this PC", n=len(hits)), "ok")
-            ScanDialog(self, hits)
+            ScanDialog(self, hits, clouds)
 
         self.log("Scanning this PC for saves of every known game…")
         self.run_async("Scanning your PC…", work, ok)
@@ -3010,15 +3054,16 @@ class App(tk.Tk):
 class ScanDialog(tk.Toplevel):
     """Games with saves on this PC, with checkboxes to back up many at once."""
 
-    def __init__(self, app, hits):
+    def __init__(self, app, hits, clouds=None):
         super().__init__(app)
         self.app = app
+        self.clouds = clouds or {}
         self.hits = sorted(hits, key=lambda h: h[0].lower())
         self.by_name = dict(self.hits)
         self.title(T("Games found on this PC"))
         self.configure(bg=C["bg"])
         self.transient(app)
-        self.geometry(f"{px(800)}x{px(600)}+{app.winfo_rootx() + px(110)}+{app.winfo_rooty() + px(40)}")
+        self.geometry(f"{px(900)}x{px(620)}+{app.winfo_rootx() + px(110)}+{app.winfo_rooty() + px(40)}")
         self.minsize(px(620), px(440))
 
         body = tk.Frame(self, bg=C["bg"])
@@ -3026,7 +3071,12 @@ class ScanDialog(tk.Toplevel):
         ttk.Label(body, text=T("{n} games with saves on this PC", n=len(self.hits)), font=app.F(15, "bold")).pack(anchor=W)
         ttk.Label(body, text=T("Tick the games to back up. Each game gets its own ZIP. "
                              "Double-click a game to open it on the Backup page."), style="Sub.TLabel",
-                  wraplength=px(720)).pack(anchor=W, pady=(2, 10))
+                  wraplength=px(820)).pack(anchor=W, pady=(2, 4))
+        synced = sum(1 for n, _ in self.hits if self.clouds.get(n, ("none",))[0] == "active")
+        supported = sum(1 for n, _ in self.hits if self.clouds.get(n, ("none",))[0] == "supported")
+        tk.Label(body, text=T("☁ {a} already synced by Steam Cloud on this PC  ·  {b} support cloud saves  ·  "
+                              "{c} have no cloud backup", a=synced, b=supported, c=len(self.hits) - synced - supported),
+                 bg=C["bg"], fg=C["link"], font=app.F(9)).pack(anchor=W, pady=(0, 10))
 
         tools = ttk.Frame(body)
         tools.pack(fill="x")
@@ -3036,12 +3086,16 @@ class ScanDialog(tk.Toplevel):
         app._placeholder(self.fe, "Filter…")
         ttk.Button(tools, text=T("Select all"), command=lambda: self.ct.check_all(True)).pack(side=LEFT, padx=(8, 0))
         ttk.Button(tools, text=T("Select none"), command=lambda: self.ct.check_all(False)).pack(side=LEFT, padx=(6, 0))
+        ttk.Button(tools, text=T("Untick Steam Cloud games"), command=self.untick_cloud).pack(side=LEFT, padx=(6, 0))
         self.filter.trace_add("write", lambda *a: self.fill())
 
         bar = ttk.Frame(body)
         bar.pack(side="bottom", fill="x")
-        self.ct = CheckTree(body, [("game", "Game", 440, True, "w"), ("where", "Locations", 90, False, "e"),
-                                   ("size", "Size", 100, False, "e")], height=12, on_change=self.update_count)
+        self.ct = CheckTree(body, [("game", "Game", 380, True, "w"), ("cloud", "Cloud saves", 210, False, "w"),
+                                   ("where", "Locations", 80, False, "e"), ("size", "Size", 90, False, "e")],
+                            height=12, on_change=self.update_count)
+        self.ct.tree.tag_configure("active", foreground=C["link"])
+        self.ct.tree.tag_configure("nocloud", foreground=C["warn"])
         self.ct.wrap.pack(fill="both", expand=True, pady=10)
         self.ct.tree.bind("<Double-1>", lambda e: self.open_one(e))
 
@@ -3083,9 +3137,22 @@ class ScanDialog(tk.Toplevel):
             if flt and flt not in name.lower():
                 continue
             sz = self.sizes.get(name)
-            self.ct.insert(name, (name, len(paths), human_size(sz) if sz is not None else "…"),
-                           tags=("odd",) if n % 2 else ())
+            state, stores = self.clouds.get(name, ("none", ""))
+            if state == "active":
+                cloud, tag = "☁ " + T("Synced by Steam Cloud"), "active"
+            elif state == "supported":
+                cloud, tag = T("Supported: {stores}", stores=stores), ""
+            else:
+                cloud, tag = T("No cloud backup"), "nocloud"
+            tags = (("odd",) if n % 2 else ()) + ((tag,) if tag else ())
+            self.ct.insert(name, (name, cloud, len(paths), human_size(sz) if sz is not None else "…"), tags=tags)
             n += 1
+        self.ct._changed()
+
+    def untick_cloud(self):
+        for name, _ in self.hits:
+            if self.clouds.get(name, ("none",))[0] == "active":
+                self.ct.set_checked(name, False, notify=False)
         self.ct._changed()
 
     def update_count(self):
@@ -3180,6 +3247,11 @@ AR.update({
     "{n} of {total} checked": "تم تحديد {n} من {total}",
     "Back up {n} game(s)": "نسخ احتياطي لـ {n} لعبة", "Back up checked": "نسخ احتياطي للمحدد",
     "Tick one or more games first.": "حدّد لعبة واحدة أو أكثر أولاً.",
+    "Cloud saves": "الحفظ السحابي", "Synced by Steam Cloud": "متزامنة مع Steam Cloud",
+    "Supported: {stores}": "مدعوم: {stores}", "No cloud backup": "بدون نسخة سحابية",
+    "Untick Steam Cloud games": "إلغاء تحديد ألعاب Steam Cloud",
+    "☁ {a} already synced by Steam Cloud on this PC  ·  {b} support cloud saves  ·  {c} have no cloud backup":
+        "☁ {a} متزامنة مع Steam Cloud على هذا الجهاز  ·  {b} تدعم الحفظ السحابي  ·  {c} بدون نسخة سحابية",
 
     # restore page
     "Restore a backup": "استعادة نسخة احتياطية",

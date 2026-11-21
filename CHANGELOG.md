@@ -13,6 +13,7 @@
 - **Light and dark themes**, switchable from the sidebar
 - **Arabic language** (العربية) with a right-to-left layout, switchable from the sidebar
 - Segoe UI Bold throughout, and a new green app icon
+- **Scan my PC** shows each game's cloud saves: synced by Steam Cloud on this PC, supported by a store (Steam, GOG, Epic, EA, Ubisoft), or no cloud backup. **Untick Steam Cloud games** leaves those out
 - Suggestions understand abbreviations like `gta 5` and `rdr2`
 - New modern dark design with a sidebar, sharp on high-DPI screens, with a dark title bar on Windows 11
 - **Restore** lists your backups, shows where each one restores to, and backs up your current saves before overwriting anything
