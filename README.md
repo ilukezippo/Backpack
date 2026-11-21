@@ -128,7 +128,7 @@ run.bat      :: starts the app
 build.bat    :: builds dist\Backpack.exe
 ```
 
-Every push to `main` builds the app with GitHub Actions. To publish a release, set `APP_VERSION` in `Backpack.py`, add the version to [CHANGELOG.md](CHANGELOG.md), and push a tag like `v1.3`: the workflow builds `PC_Savegame_Manager.exe` and publishes it with that version's changelog. The Download buttons on this page always point at the latest release.
+Every push to `main` builds the app with GitHub Actions. To publish a release, set `APP_VERSION` in `Backpack.py`, add the version to [CHANGELOG.md](CHANGELOG.md), and push a tag like `v1.3`: the workflow builds `Backpack.exe` and publishes it with that version's changelog. The Download buttons on this page always point at the latest release.
 
 ### Project layout
 
