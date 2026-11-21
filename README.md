@@ -6,7 +6,7 @@
 
 <p align="center">
   <b>Back up, restore and sync your PC game saves.</b><br>
-  Type a game's name and it finds where the saves are, using PCGamingWiki. Back them up to a ZIP, put them back later, or keep them in sync between PCs with Google Drive.
+  Type a game's name (or scan your whole PC) and it finds where the saves are, using PCGamingWiki's save data for 22,000+ games. Back them up to a ZIP, put them back later, or keep them in sync between PCs with Google Drive, OneDrive or Dropbox.
 </p>
 
 <p align="center">
@@ -43,7 +43,7 @@
 
 ## Why
 
-Every PC game keeps its saves somewhere different: `Documents`, `Saved Games`, `AppData\Roaming`, `AppData\LocalLow`, a folder next to the game… Finding them before you reinstall Windows, move to a new PC or try a mod usually means a web search per game. PC Savegame Manager does the search for you. It asks PCGamingWiki where the game saves, checks which of those folders exist on your PC, and zips them up in one click.
+Every PC game keeps its saves somewhere different: `Documents`, `Saved Games`, `AppData\Roaming`, `AppData\LocalLow`, a folder next to the game… Finding them before you reinstall Windows, move to a new PC or try a mod usually means a web search per game. PC Savegame Manager does the search for you. It looks up where the game saves (from PCGamingWiki's data), checks which of those folders exist on your PC, and zips them up in one click. Or let it scan your PC and back up every game it finds at once.
 
 It works for Steam, Epic, GOG and other store games, games without a launcher, and emulators.
 
@@ -51,16 +51,20 @@ It works for Steam, Epic, GOG and other store games, games without a launcher, a
 
 **Back up**
 
-1. Open the **Backup** tab and start typing a game's name. Pick it from the suggestions.
-2. Click **Find Save Paths**. The save folders found on your PC are listed under *Detected Save Paths* (double-click one to open it).
-3. Choose a **Backup folder** if you don't want the default, then click **Backup Files**.
+1. Open **Backup** and start typing a game's name. Pick it from the suggestions (abbreviations like `gta 5` or `rdr2` work too).
+2. Click **Find saves**. The save locations found on your PC are listed with their size (double-click one to open it). Missing one? Use **Add folder…** or **Add file…**.
+3. Choose a **Backup folder** if you don't want the default, then click **Back up**.
+
+**Back up everything**
+
+Click **Scan my PC**. The app checks every game it knows about and lists the ones with saves on your PC. Select the games you want (Ctrl+A for all) and click **Back up selected**. Handy before reinstalling Windows.
 
 You get a ZIP named after the game and the time, like `Hollow Knight_20251212_183005.zip`. Back up as often as you like: older backups are never overwritten.
 
 **Restore**
 
-1. Open the **Restore** tab and choose a backup ZIP with **Browse ZIP**.
-2. Click **Restore Backup**. Every file goes back to the folder it came from. If files are already there, the app asks before overwriting them.
+1. Open **Restore**. Your backups are listed, newest first. Select one to see where its files go, or use **Browse ZIP…** for a backup stored somewhere else.
+2. Click **Restore**. Every file goes back to the folder it came from. If files are already there, the app asks first and backs up your current saves before replacing them, so you can always go back.
 
 ## Sync saves between PCs
 
@@ -68,24 +72,25 @@ You get a ZIP named after the game and the time, like `Hollow Knight_20251212_18
   <img src="shots/google-drive.png" width="720" alt="The Sync with Google Drive tab">
 </p>
 
-The **Sync with Google Drive** tab keeps a game's saves in sync across two or more PCs:
+**Cloud Sync** keeps a game's saves in sync across two or more PCs, through Google Drive, OneDrive, Dropbox or any folder that syncs:
 
-1. Install [Google Drive for desktop](https://www.google.com/drive/download/) and sign in.
-2. Make a new, empty folder inside Google Drive for the game, for example `My Drive\PC Saves\Elden Ring`.
-3. Run PC Savegame Manager **as Administrator**.
-4. Choose the game's **Save Game Folder** and the **Google Drive Sync Folder** you just made, then click **Sync Save to Cloud**.
+1. Install the desktop app, for example [Google Drive for desktop](https://www.google.com/drive/download/), and sign in.
+2. Make a new, empty folder in it for the game, for example `My Drive\PC Saves\Elden Ring`.
+3. Choose the game's save folder (**Use found saves** fills it in after **Find saves**) and the new cloud folder, close the game, then click **Link to cloud**.
 
-The app renames the original folder to `<folder>_backup` (the first time only), creates a link in its place that points into Google Drive, and copies your saves there. The game keeps saving to the same path, and Google Drive uploads the changes. On your other PC, do the same with the same Google Drive folder.
+The app copies your saves into the cloud folder (the newer file wins and nothing is deleted), keeps the original folder as `<folder>_backup`, and puts a link in its place that points into the cloud folder. The game keeps saving to the same path, and the cloud app uploads the changes. On your other PC, do the same with the same cloud folder: newer saves already in the cloud are never overwritten by older local ones. **Undo link** puts everything back.
 
-Use a separate Google Drive folder for each game, and never the root of your Drive.
+Use a separate cloud folder for each game, and never the root of your drive.
 
 ## Features
 
-- **Finds save locations for you** from PCGamingWiki, including `Documents`, `Saved Games`, `%APPDATA%`, `%LOCALAPPDATA%` and OneDrive folders
-- **Game-name suggestions** as you type
+- **Finds save locations for you** for 22,000+ games, including `Documents` (even when moved to OneDrive), `Saved Games`, `AppData`, Steam `userdata`, and folders inside the game's install folder (Steam, Epic, GOG and Xbox libraries are detected)
+- **Instant suggestions** as you type, offline, with abbreviations (`gta 5`, `rdr2`)
+- **Scan my PC** to find every game with saves and back them all up at once
 - **Timestamped ZIP backups**, with several save folders or single save files per game
-- **One-click restore** to the original locations, with a warning before overwriting
-- **Google Drive sync** across PCs
+- **Restore list** of all your backups, with a safety backup before anything is overwritten
+- **Cloud sync** across PCs with Google Drive, OneDrive or Dropbox, with undo
+- **Modern dark interface**, sharp on high-DPI screens
 - **Updates:** checks this GitHub page for a new version at startup, or from **About**
 - **Portable:** a single .exe
 
@@ -99,7 +104,7 @@ Use a separate Google Drive folder for each game, and never the root of your Dri
 > - **Microsoft Edge** may hold the download ("isn't commonly downloaded"): open the downloads list, point at the file, choose **… → Keep**, then **Show more → Keep anyway**.
 > - **SmartScreen** may warn when you run it: choose **More info → Run anyway**.
 
-**Requirements:** Windows 10 or 11. Google Drive sync also needs Google Drive for desktop and administrator rights.
+**Requirements:** Windows 10 or 11. Cloud sync also needs your cloud drive's desktop app.
 
 ## Build from source
 
@@ -124,14 +129,16 @@ assets/, shots/          pictures for this page
 
 ## How it works
 
-- Game search and save locations come from the [PCGamingWiki](https://www.pcgamingwiki.com) API. The app expands paths like `%USERPROFILE%` and keeps the ones that exist on your PC.
-- Each backup ZIP has a small `__pcsm_paths.json` file inside that records where every file came from, so a restore can put them back.
-- Google Drive sync uses a Windows directory junction (`mklink /J`), which is why it needs administrator rights.
-- The app remembers your last backup folder in `%USERPROFILE%\.pc_savegame_manager_cache.json`. See the [privacy policy](PRIVACY.md).
+- Game names and save locations come from the [Ludusavi manifest](https://github.com/mtkennerly/ludusavi-manifest), which packs [PCGamingWiki](https://www.pcgamingwiki.com)'s save data into one file. The app downloads it from GitHub on first start (about 18 MB), keeps a compact copy, and checks for changes once a week. If a game isn't in it, the app asks the PCGamingWiki API directly.
+- Paths like `<winDocuments>` or `<base>` (the game's install folder) are turned into real folders on your PC, and only the ones that exist are shown.
+- Each backup ZIP has a small `__pcsm_paths.json` file inside that records where every file came from, so a restore can put them back. Backups from older versions still restore.
+- Cloud sync uses a Windows directory junction (`mklink /J`).
+- Settings and the game list are kept in `%LOCALAPPDATA%\PC Savegame Manager`. See the [privacy policy](PRIVACY.md).
 
 ## Known limits
 
-- Save detection is only as good as the game's PCGamingWiki page. Some games have missing or incomplete save info.
+- Save detection is only as good as the game's PCGamingWiki page. Some games have missing or incomplete save info: use **Add folder…** for those.
+- Games that save only to the Windows registry aren't backed up.
 - Games that keep saves only in Steam Cloud or another cloud service may have nothing on disk to back up.
 - Close the game before you back up or restore.
 - Windows only.

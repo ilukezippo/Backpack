@@ -1,110 +1,684 @@
+"""
+PC Savegame Manager
+Find, back up, restore and cloud-sync PC game saves.
+
+Save locations come from the Ludusavi manifest (built from PCGamingWiki and
+hosted on GitHub), with a live PCGamingWiki lookup as a fallback.
+Only the Python standard library is needed.
+"""
+
 import os
 import re
 import io
 import sys
 import json
+import glob
+import stat
+import queue
+import shutil
 import zipfile
 import threading
 import datetime
+import subprocess
+import traceback
+import webbrowser
+import urllib.error
 import urllib.parse
 import urllib.request
 from html.parser import HTMLParser
-import shutil
-import webbrowser
-import traceback
+
 import tkinter as tk
+import tkinter.font as tkfont
 from tkinter import ttk, filedialog, messagebox
-import webbrowser
 
-# -----------------------------
+# -----------------------------------------------------------------------------
 # App metadata
-# -----------------------------
-APP_VERSION = "v1.2"
-APP_TITLE = f"PC Savegame Manager {APP_VERSION}"
-DATE_APP = "2025/12/12"
+# -----------------------------------------------------------------------------
+APP_NAME = "PC Savegame Manager"
+APP_VERSION = "v1.3"
+APP_TITLE = f"{APP_NAME} {APP_VERSION}"
+DATE_APP = "2026/11/21"
 
-# Directories / cache
-CACHE_FILE = os.path.join(os.path.expanduser("~"), ".pc_savegame_manager_cache.json")
-DEFAULT_BACKUP_DIR = os.path.join(os.path.expanduser("~"), "GameSaveBackups")
-
-# GitHub + Donate
 GITHUB_REPO_URL = "https://github.com/ilukezippo/PC_Savegame_Manager"
 GITHUB_RELEASES_PAGE = GITHUB_REPO_URL + "/releases"
+GITHUB_ISSUES_PAGE = GITHUB_REPO_URL + "/issues"
 GITHUB_API_LATEST = "https://api.github.com/repos/ilukezippo/PC_Savegame_Manager/releases/latest"
 DONATE_PAGE = "https://buymeacoffee.com/ilukezippo"
 
 PCGW_API = "https://www.pcgamingwiki.com/w/api.php"
+MANIFEST_URL = "https://raw.githubusercontent.com/mtkennerly/ludusavi-manifest/master/data/manifest.yaml"
+MANIFEST_MAX_AGE_DAYS = 7
+INDEX_FORMAT = 1
+
+# A real User-Agent. Requests with Python's default "Python-urllib/x.y"
+# are commonly rejected (HTTP 403), which is what broke the suggestions.
+USER_AGENT = f"PC-Savegame-Manager/{APP_VERSION.lstrip('v')} (+{GITHUB_REPO_URL})"
+
+IS_WINDOWS = os.name == "nt"
+SCALE = 1.0   # UI scale for high-DPI screens, set when the window is created
 
 
-# -----------------------------
-# Cache load/save
-# -----------------------------
-def load_cache():
+def px(n):
+    return int(round(n * SCALE))
+
+
+# -----------------------------------------------------------------------------
+# Data folder + settings
+# -----------------------------------------------------------------------------
+def _data_dir():
+    base = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), ".local", "share")
+    d = os.path.join(base, "PC Savegame Manager")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+DATA_DIR = _data_dir()
+SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json")
+INDEX_FILE = os.path.join(DATA_DIR, "games_index.json")
+LEGACY_CACHE_FILE = os.path.join(os.path.expanduser("~"), ".pc_savegame_manager_cache.json")
+DEFAULT_BACKUP_DIR = os.path.join(os.path.expanduser("~"), "GameSaveBackups")
+
+
+def _read_json(path, default):
     try:
-        with open(CACHE_FILE, "r", encoding="utf-8") as f:
+        with open(path, "r", encoding="utf-8") as f:
             return json.load(f)
-    except:
+    except Exception:
+        return default
+
+
+def _write_json_atomic(path, data, indent=None):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=indent)
+    os.replace(tmp, path)
+
+
+class Settings:
+    """Small JSON settings store. Migrates the v1.x cache file once."""
+
+    def __init__(self):
+        self.data = _read_json(SETTINGS_FILE, None)
+        if self.data is None:
+            self.data = {}
+            legacy = _read_json(LEGACY_CACHE_FILE, {})
+            if isinstance(legacy, dict):
+                if legacy.get("last_backup_dir"):
+                    self.data["backup_dir"] = legacy["last_backup_dir"]
+                pcgw = {k: v for k, v in legacy.items()
+                        if isinstance(v, dict) and v.get("hints")}
+                if pcgw:
+                    self.data["pcgw_cache"] = pcgw
+            self.save()
+
+    def get(self, key, default=None):
+        return self.data.get(key, default)
+
+    def set(self, key, value):
+        self.data[key] = value
+        self.save()
+
+    def save(self):
+        try:
+            _write_json_atomic(SETTINGS_FILE, self.data, indent=2)
+        except Exception:
+            pass
+
+
+# -----------------------------------------------------------------------------
+# HTTP
+# -----------------------------------------------------------------------------
+def http_get(url, timeout=15, headers=None):
+    h = {"User-Agent": USER_AGENT, "Accept": "application/json, */*"}
+    if headers:
+        h.update(headers)
+    req = urllib.request.Request(url, headers=h)
+    return urllib.request.urlopen(req, timeout=timeout)
+
+
+def http_get_json(url, timeout=15):
+    with http_get(url, timeout) as r:
+        return json.loads(r.read().decode("utf-8", errors="replace"))
+
+
+def describe_net_error(e):
+    if isinstance(e, urllib.error.HTTPError):
+        return f"HTTP {e.code} {e.reason}"
+    if isinstance(e, urllib.error.URLError):
+        return f"network error ({e.reason})"
+    return str(e) or e.__class__.__name__
+
+
+# -----------------------------------------------------------------------------
+# Ludusavi manifest -> compact game index
+# -----------------------------------------------------------------------------
+def _split_yaml_key(s):
+    """Split 'key: value' / '"quoted key": value' -> (key, value or '')."""
+    if s.startswith('"'):
+        i, n = 1, len(s)
+        while i < n:
+            c = s[i]
+            if c == "\\":
+                i += 2
+                continue
+            if c == '"':
+                break
+            i += 1
+        raw = s[: i + 1]
+        try:
+            key = json.loads(raw)
+        except Exception:
+            key = raw[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+        rest = s[i + 1:]
+        if rest.startswith(":"):
+            rest = rest[1:]
+        return key, rest.strip()
+    if s.startswith("'"):
+        i, n = 1, len(s)
+        while i < n:
+            if s[i] == "'":
+                if i + 1 < n and s[i + 1] == "'":
+                    i += 2
+                    continue
+                break
+            i += 1
+        key = s[1:i].replace("''", "'")
+        rest = s[i + 1:]
+        if rest.startswith(":"):
+            rest = rest[1:]
+        return key, rest.strip()
+    idx = s.find(": ")
+    if idx >= 0:
+        return s[:idx], s[idx + 2:].strip()
+    if s.endswith(":"):
+        return s[:-1], ""
+    return s, ""
+
+
+def _yaml_scalar(v):
+    v = v.strip()
+    if v.startswith('"') or v.startswith("'"):
+        return _split_yaml_key(v + ":")[0]
+    return v
+
+
+def parse_manifest(lines):
+    """
+    Line-based reader for the Ludusavi manifest (regular, machine-written YAML).
+    Keeps only what a Windows backup needs: file paths (with tags) that apply
+    to Windows, install-folder names, and aliases.
+    """
+    games, aliases = {}, {}
+    name = None
+    game = None
+    section = None
+    path = None
+    tags, conds, sub = [], [], None
+
+    def flush_path():
+        nonlocal path
+        if game is not None and path is not None:
+            applies = (not conds) or any(c.get("os") in (None, "windows") for c in conds)
+            if applies and "<xdg" not in path:
+                t = ("s" if "save" in tags else "") + ("c" if "config" in tags else "")
+                game["f"].append([path, t])
+        path = None
+
+    def flush_game():
+        flush_path()
+        if name is not None and game is not None and game["f"]:
+            games[name] = game
+
+    for raw in lines:
+        line = raw.rstrip("\r\n")
+        if not line or line == "---" or line.lstrip().startswith("#"):
+            continue
+        s = line.lstrip(" ")
+        ind = len(line) - len(s)
+
+        if ind == 0:
+            flush_game()
+            name = _split_yaml_key(s)[0]
+            game = {"f": [], "d": []}
+            section = None
+            continue
+        if game is None:
+            continue
+
+        if ind == 2:
+            flush_path()
+            key, val = _split_yaml_key(s)
+            section = key if key in ("files", "installDir") else None
+            if key == "alias" and val:
+                aliases[name] = _yaml_scalar(val)
+            continue
+
+        if section == "installDir":
+            if ind == 4:
+                game["d"].append(_split_yaml_key(s)[0])
+        elif section == "files":
+            if ind == 4:
+                flush_path()
+                path = _split_yaml_key(s)[0]
+                tags, conds, sub = [], [], None
+            elif ind == 6:
+                sub = _split_yaml_key(s)[0]
+            elif ind == 8 and s.startswith("- "):
+                item = s[2:].strip()
+                if sub == "tags":
+                    tags.append(item)
+                elif sub == "when":
+                    k, v = _split_yaml_key(item)
+                    conds.append({k: _yaml_scalar(v)} if v else {})
+            elif ind == 10 and sub == "when" and conds:
+                k, v = _split_yaml_key(s)
+                conds[-1][k] = _yaml_scalar(v)
+    flush_game()
+
+    aliases = {a: t for a, t in aliases.items() if t in games}
+    return games, aliases
+
+
+def norm_name(s):
+    s = s.lower().replace("&", " and ")
+    return re.sub(r"[^a-z0-9]+", " ", s).strip()
+
+
+class GameIndex:
+    """All games with known Windows save locations, plus fast name search."""
+
+    def __init__(self, games, aliases, fetched=0, etag=""):
+        self.games = games
+        self.aliases = aliases
+        self.fetched = fetched
+        self.etag = etag
+        self._lower = {}
+        self._norm = {}
+        names = list(games.keys()) + list(aliases.keys())
+        for n in names:
+            self._lower.setdefault(n.lower(), n)
+            self._norm.setdefault(norm_name(n), n)
+        # (normalized, acronym, display) sorted by length so shorter titles rank first
+        self._search = sorted(((norm_name(n), self._acronym(norm_name(n)), n) for n in names),
+                              key=lambda t: (len(t[0]), t[0]))
+
+    _ROMAN = {"ii": "2", "iii": "3", "iv": "4", "v": "5", "vi": "6", "vii": "7", "viii": "8", "ix": "9",
+              "x": "10", "xi": "11", "xii": "12"}
+
+    @classmethod
+    def _acronym(cls, nn):
+        """'grand theft auto v' -> ('gtav', 'gta5'); 'red dead redemption 2' -> ('rdr2', 'rdr2')."""
+        words = nn.split()
+        if len(words) < 2:
+            return ()
+        a = "".join(w if (w.isdigit() or w in cls._ROMAN) else w[0] for w in words)
+        b = "".join(cls._ROMAN.get(w, w) if (w.isdigit() or w in cls._ROMAN) else w[0] for w in words)
+        return (a,) if a == b else (a, b)
+
+    def __len__(self):
+        return len(self.games)
+
+    def lookup(self, name):
+        """Exact-ish match -> (display name, canonical name, entry) or None."""
+        if not name:
+            return None
+        n = name.strip()
+        hit = self._lower.get(n.lower()) or self._norm.get(norm_name(n))
+        if not hit:
+            return None
+        canon = self.aliases.get(hit, hit)
+        entry = self.games.get(canon)
+        return (hit, canon, entry) if entry else None
+
+    def suggest(self, query, limit=12):
+        q = norm_name(query)
+        if not q:
+            return []
+        exact, starts, words, contains = [], [], [], []
+        qw = " " + q
+        qa = q.replace(" ", "")
+        for nn, acrs, disp in self._search:
+            if q not in nn:
+                if len(qa) >= 2 and any(a.startswith(qa) for a in acrs):
+                    (exact if qa in acrs else words).append(disp)
+                continue
+            if nn == q:
+                exact.append(disp)
+            elif nn.startswith(q):
+                starts.append(disp)
+            elif qw in " " + nn:
+                words.append(disp)
+            else:
+                contains.append(disp)
+            if len(exact) + len(starts) >= limit:
+                break
+        out = []
+        for d in exact + starts + words + contains:
+            if d not in out:
+                out.append(d)
+            if len(out) >= limit:
+                break
+        return out
+
+    # persistence -------------------------------------------------------
+    def save(self, path=INDEX_FILE):
+        _write_json_atomic(path, {
+            "format": INDEX_FORMAT, "fetched": self.fetched, "etag": self.etag,
+            "games": self.games, "aliases": self.aliases,
+        })
+
+    @classmethod
+    def load(cls, path=INDEX_FILE):
+        data = _read_json(path, None)
+        if not data or data.get("format") != INDEX_FORMAT or not data.get("games"):
+            return None
+        return cls(data["games"], data.get("aliases", {}), data.get("fetched", 0), data.get("etag", ""))
+
+
+def download_index(old=None, progress=None):
+    """
+    Download the manifest and build the index. Uses the ETag so an unchanged
+    manifest is not downloaded again. Returns a GameIndex.
+    """
+    headers = {}
+    if old is not None and old.etag:
+        headers["If-None-Match"] = old.etag
+    try:
+        resp = http_get(MANIFEST_URL, timeout=60, headers=headers)
+    except urllib.error.HTTPError as e:
+        if e.code == 304 and old is not None:
+            old.fetched = datetime.datetime.now().timestamp()
+            old.save()
+            return old
+        raise
+    with resp:
+        total = int(resp.headers.get("Content-Length") or 0)
+        etag = resp.headers.get("ETag", "")
+        buf = io.BytesIO()
+        got = 0
+        while True:
+            chunk = resp.read(256 * 1024)
+            if not chunk:
+                break
+            buf.write(chunk)
+            got += len(chunk)
+            if progress:
+                progress(got, total)
+    text = buf.getvalue().decode("utf-8", errors="replace")
+    games, aliases = parse_manifest(text.splitlines())
+    if len(games) < 1000:
+        raise RuntimeError("The downloaded game list looks incomplete.")
+    idx = GameIndex(games, aliases, datetime.datetime.now().timestamp(), etag)
+    idx.save()
+    return idx
+
+
+# -----------------------------------------------------------------------------
+# Windows folders, game install folders
+# -----------------------------------------------------------------------------
+def _known_folder(guid_str):
+    """SHGetKnownFolderPath: handles Documents moved to OneDrive, etc."""
+    if not IS_WINDOWS:
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+        import uuid
+
+        class GUID(ctypes.Structure):
+            _fields_ = [("Data1", wintypes.DWORD), ("Data2", wintypes.WORD),
+                        ("Data3", wintypes.WORD), ("Data4", ctypes.c_ubyte * 8)]
+
+        u = uuid.UUID(guid_str)
+        g = GUID(u.fields[0], u.fields[1], u.fields[2],
+                 (ctypes.c_ubyte * 8).from_buffer_copy(u.bytes[8:]))
+        p = ctypes.c_wchar_p()
+        if ctypes.windll.shell32.SHGetKnownFolderPath(ctypes.byref(g), 0, None, ctypes.byref(p)) != 0:
+            return None
+        val = p.value
+        ctypes.windll.ole32.CoTaskMemFree(p)
+        return val
+    except Exception:
+        return None
+
+
+FOLDERID_DOCUMENTS = "FDD39AD0-238F-46AF-ADB4-6C85480369C7"
+FOLDERID_SAVED_GAMES = "4C5C32FF-BB9D-43B0-B5B4-2D72E54EAAA4"
+FOLDERID_LOCAL_APPDATA_LOW = "A520A1A4-1780-4FF6-BD18-167343C5AF16"
+
+
+def _reg_values(root_name, subkey, value_names):
+    if not IS_WINDOWS:
+        return {}
+    try:
+        import winreg
+        root = getattr(winreg, root_name)
+        out = {}
+        with winreg.OpenKey(root, subkey) as k:
+            for v in value_names:
+                try:
+                    out[v] = winreg.QueryValueEx(k, v)[0]
+                except OSError:
+                    pass
+        return out
+    except Exception:
         return {}
 
 
-def save_cache(data):
+def _reg_subkeys(root_name, subkey):
+    if not IS_WINDOWS:
+        return []
     try:
-        with open(CACHE_FILE, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-    except:
-        pass
+        import winreg
+        root = getattr(winreg, root_name)
+        names = []
+        with winreg.OpenKey(root, subkey) as k:
+            i = 0
+            while True:
+                try:
+                    names.append(winreg.EnumKey(k, i))
+                except OSError:
+                    break
+                i += 1
+        return names
+    except Exception:
+        return []
 
 
-def log_append(widget, text):
-    """Thread-safe append to a Tk Text widget."""
-    def _do():
+def _drives():
+    if not IS_WINDOWS:
+        return []
+    return [f"{c}:\\" for c in "CDEFGHIJKLMNOPQRSTUVWXYZ" if os.path.exists(f"{c}:\\")]
+
+
+def _steam_roots():
+    roots = []
+    for hive, key, val in (("HKEY_CURRENT_USER", r"Software\Valve\Steam", "SteamPath"),
+                           ("HKEY_LOCAL_MACHINE", r"SOFTWARE\WOW6432Node\Valve\Steam", "InstallPath"),
+                           ("HKEY_LOCAL_MACHINE", r"SOFTWARE\Valve\Steam", "InstallPath")):
+        p = _reg_values(hive, key, [val]).get(val)
+        if p:
+            roots.append(os.path.normpath(p))
+    for d in _drives():
+        for sub in (r"Program Files (x86)\Steam", r"Program Files\Steam", "Steam", "SteamLibrary"):
+            roots.append(os.path.join(d, sub))
+    libs = []
+    for r in roots:
+        vdf = os.path.join(r, "steamapps", "libraryfolders.vdf")
         try:
-            widget.config(state="normal")
-            widget.insert("end", text + "\n")
-            widget.see("end")
-            widget.config(state="disabled")
+            with open(vdf, "r", encoding="utf-8", errors="replace") as f:
+                for m in re.finditer(r'"path"\s+"([^"]+)"', f.read()):
+                    libs.append(os.path.normpath(m.group(1).replace("\\\\", "\\")))
         except Exception:
-            # If widget was destroyed while a worker was still running
             pass
-
-    try:
-        if threading.current_thread() is threading.main_thread():
-            _do()
-        else:
-            widget.after(0, _do)
-    except Exception:
-        pass
+    out = []
+    for p in roots + libs:
+        if os.path.isdir(p) and p.lower() not in (o.lower() for o in out):
+            out.append(p)
+    return out
 
 
-
-# -----------------------------
-# Resource path + app icon
-# -----------------------------
-def resource_path(relative_path):
-    try:
-        # PyInstaller creates _MEIPASS at runtime
-        base_path = sys._MEIPASS
-    except Exception:
-        # Running in normal Python environment
-        base_path = os.path.abspath(".")
-    return os.path.join(base_path, relative_path)
-
-
-
-def set_app_icon(root):
-    path = resource_path("logo.ico")
-    if os.path.exists(path):
+def _known_installs():
+    """Exact install folders from Epic and GOG: {folder name lower: path}."""
+    out = {}
+    progdata = os.environ.get("PROGRAMDATA", r"C:\ProgramData")
+    for item in glob.glob(os.path.join(progdata, "Epic", "EpicGamesLauncher", "Data", "Manifests", "*.item")):
         try:
-            root.iconbitmap(resource_path("logo.ico"))
-        except:
+            loc = _read_json(item, {}).get("InstallLocation")
+            if loc and os.path.isdir(loc):
+                out[os.path.basename(os.path.normpath(loc)).lower()] = loc
+        except Exception:
             pass
+    for base in (r"SOFTWARE\WOW6432Node\GOG.com\Games", r"SOFTWARE\GOG.com\Games"):
+        for sk in _reg_subkeys("HKEY_LOCAL_MACHINE", base):
+            loc = _reg_values("HKEY_LOCAL_MACHINE", base + "\\" + sk, ["path"]).get("path")
+            if loc and os.path.isdir(loc):
+                out[os.path.basename(os.path.normpath(loc)).lower()] = loc
+    return out
 
 
+class PathContext:
+    """Everything needed to turn manifest placeholders into real paths."""
 
-# -----------------------------
-# HTML parser
-# -----------------------------
-class TextExtractor(HTMLParser):
+    def __init__(self):
+        home = os.path.expanduser("~")
+        env = os.environ.get
+        self.home = home
+        self.appdata = env("APPDATA") or os.path.join(home, "AppData", "Roaming")
+        self.localappdata = env("LOCALAPPDATA") or os.path.join(home, "AppData", "Local")
+        self.locallow = _known_folder(FOLDERID_LOCAL_APPDATA_LOW) or os.path.join(home, "AppData", "LocalLow")
+        self.documents = _known_folder(FOLDERID_DOCUMENTS) or os.path.join(home, "Documents")
+        self.saved_games = _known_folder(FOLDERID_SAVED_GAMES) or os.path.join(home, "Saved Games")
+        self.public = env("PUBLIC") or r"C:\Users\Public"
+        self.programdata = env("PROGRAMDATA") or r"C:\ProgramData"
+        self.windir = env("WINDIR") or r"C:\Windows"
+        self.username = env("USERNAME") or os.path.basename(home)
+
+        self.steam_roots = _steam_roots()
+        roots = [os.path.join(r, "steamapps", "common") for r in self.steam_roots]
+        for d in _drives():
+            for sub in ("Program Files", "Program Files (x86)", "Games", "GOG Games",
+                        "Epic Games", r"Program Files\Epic Games", r"Program Files (x86)\GOG Galaxy\Games",
+                        "XboxGames", r"Program Files\ModifiableWindowsApps"):
+                roots.append(os.path.join(d, sub))
+        self.game_roots = []
+        self._listings = []
+        for r in roots:
+            if os.path.isdir(r) and r.lower() not in (g.lower() for g in self.game_roots):
+                self.game_roots.append(r)
+                try:
+                    self._listings.append((r, {n.lower(): n for n in os.listdir(r)}))
+                except Exception:
+                    pass
+        self.installs = _known_installs()
+
+        self.fixed = {
+            "<home>": home, "<winAppData>": self.appdata, "<winLocalAppData>": self.localappdata,
+            "<winLocalAppDataLow>": self.locallow, "<winDocuments>": self.documents,
+            "<winPublic>": self.public, "<winProgramData>": self.programdata, "<winDir>": self.windir,
+            "<osUserName>": self.username, "<storeUserId>": "*", "<storeGameId>": "*",
+        }
+
+    def install_dirs(self, names):
+        found = []
+        for n in names:
+            nl = n.lower()
+            if nl in self.installs:
+                found.append(self.installs[nl])
+            for root, listing in self._listings:
+                if nl in listing:
+                    found.append(os.path.join(root, listing[nl]))
+        out = []
+        for f in found:
+            if f.lower() not in (o.lower() for o in out):
+                out.append(f)
+        return out
+
+
+_ctx_lock = threading.Lock()
+_ctx = None
+
+
+def path_context(refresh=False):
+    global _ctx
+    with _ctx_lock:
+        if _ctx is None or refresh:
+            _ctx = PathContext()
+        return _ctx
+
+
+_GLOB_CHARS = ("*", "?")
+
+
+def _probe(pattern):
+    """Return existing paths matching a concrete path that may contain * / ?."""
+    p = os.path.normpath(pattern)
+    if not any(c in p for c in _GLOB_CHARS):
+        return [p] if os.path.exists(p) else []
+    first = min(p.find(c) for c in _GLOB_CHARS if c in p)
+    prefix = os.path.dirname(p[:first])
+    if not prefix or not os.path.isdir(prefix):
+        return []
+    esc = p.replace("[", "[[]")
+    try:
+        return [os.path.normpath(x) for x in glob.glob(esc, recursive="**" in p)]
+    except Exception:
+        return []
+
+
+def expand_manifest_path(path, entry, ctx):
+    """Manifest path with <placeholders> -> list of concrete patterns."""
+    p = path
+    for k, v in ctx.fixed.items():
+        if k in p:
+            p = p.replace(k, v)
+    if "<" not in p:
+        return [p]
+    out = []
+    if "<base>" in p or "<game>" in p:
+        for base in ctx.install_dirs(entry.get("d", [])):
+            q = p.replace("<base>", base).replace("<game>", os.path.basename(base))
+            if "<root>" in q:
+                q = q.replace("<root>", os.path.dirname(os.path.dirname(os.path.dirname(base))))
+            if "<" not in q:
+                out.append(q)
+    elif "<root>" in p:
+        for r in ctx.steam_roots:
+            q = p.replace("<root>", r)
+            if "<" not in q:
+                out.append(q)
+    return out
+
+
+def collapse_nested(paths):
+    """Drop paths that live inside another path in the list."""
+    keep = []
+    for p in sorted(set(paths), key=lambda x: (len(x), x.lower())):
+        pl = p.lower().rstrip("\\/")
+        if any(pl == k.lower().rstrip("\\/") or pl.startswith(k.lower().rstrip("\\/") + os.sep)
+               for k in keep):
+            continue
+        keep.append(p)
+    return sorted(keep, key=str.lower)
+
+
+def find_saves_in_manifest(entry, ctx=None, include_config=True):
+    """-> (existing paths, number of locations checked)."""
+    ctx = ctx or path_context()
+    found, checked = [], 0
+    for path, tags in entry.get("f", []):
+        if not include_config and tags == "c":
+            continue
+        for concrete in expand_manifest_path(path, entry, ctx):
+            checked += 1
+            found.extend(_probe(concrete))
+    return collapse_nested(found), checked
+
+
+# -----------------------------------------------------------------------------
+# PCGamingWiki live lookup (fallback)
+# -----------------------------------------------------------------------------
+class _TextExtractor(HTMLParser):
     def __init__(self):
         super().__init__()
         self._buf = io.StringIO()
@@ -112,1295 +686,1700 @@ class TextExtractor(HTMLParser):
     def handle_data(self, data):
         self._buf.write(data)
 
+    def handle_starttag(self, tag, attrs):
+        if tag in ("br", "td", "tr", "li", "p", "div"):
+            self._buf.write("\n")
+
     def get_text(self):
         return self._buf.getvalue()
 
 
-# -----------------------------
-# PCGamingWiki functions
-# -----------------------------
-def pcgw_search_title(game_name):
-    params = {
-        "action": "opensearch",
-        "search": game_name,
-        "limit": 1,
-        "namespace": 0,
-        "format": "json",
-    }
-    url = PCGW_API + "?" + urllib.parse.urlencode(params)
-    with urllib.request.urlopen(url, timeout=15) as r:
-        data = json.loads(r.read().decode("utf-8", errors="replace"))
-    if len(data) >= 2 and data[1]:
-        return data[1][0]
-    return None
+def pcgw_suggest(query, limit=12):
+    params = {"action": "opensearch", "search": query, "limit": limit, "namespace": 0, "format": "json"}
+    data = http_get_json(PCGW_API + "?" + urllib.parse.urlencode(params), timeout=10)
+    return list(data[1]) if len(data) >= 2 else []
 
 
-def pcgw_find_save_section_index(title):
-    params = {
-        "action": "parse",
-        "page": title,
-        "prop": "sections",
-        "format": "json",
-    }
-    url = PCGW_API + "?" + urllib.parse.urlencode(params)
-    with urllib.request.urlopen(url, timeout=15) as r:
-        data = json.loads(r.read().decode("utf-8", errors="replace"))
-    sections = data.get("parse", {}).get("sections", [])
-    for s in sections:
-        if s.get("line", "").strip().lower() == "save game data location":
-            return s.get("index")
+def pcgw_save_hints(game_name):
+    """-> (matched title, list of raw Windows path hints)."""
+    params = {"action": "opensearch", "search": game_name, "limit": 1, "namespace": 0, "format": "json"}
+    data = http_get_json(PCGW_API + "?" + urllib.parse.urlencode(params))
+    if len(data) < 2 or not data[1]:
+        return None, []
+    title = data[1][0]
+    params = {"action": "parse", "page": title, "prop": "sections", "format": "json", "redirects": 1}
+    sections = http_get_json(PCGW_API + "?" + urllib.parse.urlencode(params)).get("parse", {}).get("sections", [])
+    idx = None
     for s in sections:
         if "save game data location" in s.get("line", "").strip().lower():
-            return s.get("index")
-    return None
-
-
-def pcgw_get_save_section_html(title, idx):
-    params = {
-        "action": "parse",
-        "page": title,
-        "prop": "text",
-        "section": idx,
-        "format": "json",
-    }
-    url = PCGW_API + "?" + urllib.parse.urlencode(params)
-    with urllib.request.urlopen(url, timeout=15) as r:
-        data = json.loads(r.read().decode("utf-8", errors="replace"))
-    return data.get("parse", {}).get("text", {}).get("*", "")
+            idx = s.get("index")
+            break
+    if idx is None:
+        return title, []
+    params = {"action": "parse", "page": title, "prop": "text", "section": idx, "format": "json", "redirects": 1}
+    html = http_get_json(PCGW_API + "?" + urllib.parse.urlencode(params)).get("parse", {}).get("text", {}).get("*", "")
+    return title, extract_windows_paths_from_html(html)
 
 
 def extract_windows_paths_from_html(html):
-    parser = TextExtractor()
+    parser = _TextExtractor()
     parser.feed(html)
     text = parser.get_text()
-
-    patterns = [
-        r"[A-Za-z]:\\[^\n\r<>\|\?\*\"]+",
-        r"%[A-Za-z_]+%\\[^\n\r<>\|\?\*\"]+",
-        r"~\\[^\n\r<>\|\?\*\"]+",
-        r"\\Users\\[^\\\n\r]+\\[^\n\r<>\|\?\*\"]+",
-        r"Documents\\[^\n\r<>\|\?\*\"]+",
-        r"Saved Games\\[^\n\r<>\|\?\*\"]+",
-        r"AppData\\Roaming\\[^\n\r<>\|\?\*\"]+",
-        r"AppData\\Local\\[^\n\r<>\|\?\*\"]+",
-        r"OneDrive\\Documents\\[^\n\r<>\|\?\*\"]+",
-    ]
-
-    rx = re.compile("(" + ")|(".join(patterns) + ")")
-    candidates = set(m.group(0) for m in rx.finditer(text))
-
-    cleaned = []
-    for c in candidates:
-        p = c.strip().rstrip(". ;:\"')(")
-        if len(p.split("\\")) < 2:
-            continue
-        cleaned.append(p)
-
-    return sorted(set(cleaned))
+    rx = re.compile(r"(?:[A-Za-z]:\\|%[A-Za-z_]+%\\|~\\)[^\n\r<>|?\"]+")
+    out = set()
+    for m in rx.finditer(text):
+        p = m.group(0).strip().rstrip(". ;:\"')(\\")
+        if p.count("\\") >= 1:
+            out.add(p)
+    return sorted(out)
 
 
-# -----------------------------
-# Path expansion
-# -----------------------------
-def expand_path_hint(h):
-    home = os.path.expanduser("~")
-    docs = os.path.join(home, "Documents")
-    saved = os.path.join(home, "Saved Games")
-
+def expand_pcgw_hint(h):
+    ctx = path_context()
     env = {
-        "%USERPROFILE%": home,
-        "%HOMEPATH%": os.environ.get("HOMEPATH", home),
-        "%HOMEDRIVE%": os.environ.get("HOMEDRIVE", "C:"),
-        "%APPDATA%": os.environ.get("APPDATA", os.path.join(home, "AppData", "Roaming")),
-        "%LOCALAPPDATA%": os.environ.get("LOCALAPPDATA", os.path.join(home, "AppData", "Local")),
-        "%PROGRAMDATA%": os.environ.get("PROGRAMDATA", r"C:\ProgramData"),
-        "%PUBLIC%": os.environ.get("PUBLIC", r"C:\Users\Public"),
+        "%USERPROFILE%": ctx.home, "%APPDATA%": ctx.appdata, "%LOCALAPPDATA%": ctx.localappdata,
+        "%PROGRAMDATA%": ctx.programdata, "%PUBLIC%": ctx.public, "%WINDIR%": ctx.windir,
+        "%HOMEPATH%": ctx.home, "%USERNAME%": ctx.username,
     }
-
     p = h
-
-    if p.startswith("~\\") or p.startswith("~/"):
-        p = os.path.join(home, p[2:])
-
-    l = p.lower()
-    if l.startswith("documents\\"):
-        p = os.path.join(docs, p.split("\\", 1)[1])
-    elif l.startswith("saved games\\"):
-        p = os.path.join(saved, p.split("\\", 1)[1])
-
+    if p.startswith("~\\"):
+        p = os.path.join(ctx.home, p[2:])
     for k, v in env.items():
-        p = p.replace(k, v)
-
-    return os.path.normpath(p.replace("/", "\\"))
-
-
-def enumerate_existing_paths(hints):
-    found = []
-    for hint in hints:
-        exp = expand_path_hint(hint)
-        if os.path.exists(exp):
-            found.append(exp)
-    return sorted(set(found))
+        p = re.sub(re.escape(k), lambda _m, v=v: v, p, flags=re.I)
+    p = p.replace(os.path.join(ctx.home, "Documents"), ctx.documents)
+    p = p.replace(os.path.join(ctx.home, "Saved Games"), ctx.saved_games)
+    return os.path.normpath(p.replace("/", "\\") if IS_WINDOWS else p)
 
 
-# -----------------------------
-# Backup creation
-# -----------------------------
-def make_backup(game_name, paths, backup_root, log_widget):
-    timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-    safe_name = re.sub(r"[^\w\s.-]", "_", game_name).strip() or "Game"
-    out_dir = os.path.join(backup_root, safe_name)
+# -----------------------------------------------------------------------------
+# File helpers
+# -----------------------------------------------------------------------------
+def path_size(p):
+    try:
+        if os.path.isfile(p):
+            return os.path.getsize(p), 1
+        total = files = 0
+        for root, _dirs, fs in os.walk(p):
+            for f in fs:
+                try:
+                    total += os.path.getsize(os.path.join(root, f))
+                    files += 1
+                except OSError:
+                    pass
+        return total, files
+    except OSError:
+        return 0, 0
+
+
+def human_size(n):
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} GB"
+
+
+def open_in_explorer(p):
+    try:
+        if IS_WINDOWS:
+            if os.path.isfile(p):
+                subprocess.Popen(["explorer", "/select,", os.path.normpath(p)])
+            else:
+                os.startfile(p)
+        else:
+            webbrowser.open("file://" + (p if os.path.isdir(p) else os.path.dirname(p)))
+    except Exception:
+        pass
+
+
+def safe_name(s):
+    return re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", s).strip().rstrip(".") or "Game"
+
+
+def is_junction(p):
+    try:
+        st = os.lstat(p)
+    except OSError:
+        return False
+    attrs = getattr(st, "st_file_attributes", 0)
+    if attrs & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400):
+        return True
+    return os.path.islink(p)
+
+
+def junction_target(p):
+    try:
+        t = os.readlink(p)
+        return t[4:] if t.startswith("\\\\?\\") else t
+    except Exception:
+        return ""
+
+
+# -----------------------------------------------------------------------------
+# Backup / restore
+# -----------------------------------------------------------------------------
+META_NAME = "__pcsm_paths.json"
+
+
+def make_backup(game_name, paths, backup_root, log, tag=""):
+    ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    name = safe_name(game_name)
+    out_dir = os.path.join(backup_root, name)
     os.makedirs(out_dir, exist_ok=True)
-    zip_path = os.path.join(out_dir, f"{safe_name}_{timestamp}.zip")
+    zip_path = os.path.join(out_dir, f"{name}_{tag + '_' if tag else ''}{ts}.zip")
+    log(f"Creating backup: {zip_path}")
 
-    log_append(log_widget, f"→ Creating backup: {zip_path}")
-
-    records = []
-
+    records, count, skipped = [], 0, 0
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as z:
         for idx, base in enumerate(paths):
             base = os.path.normpath(base)
-
             if os.path.isdir(base):
                 records.append({"index": idx, "type": "dir", "base": base})
-                for root, dirs, files in os.walk(base):
+                for root, _dirs, files in os.walk(base):
                     for f in files:
                         fpath = os.path.join(root, f)
-                        rel = os.path.relpath(fpath, base)
-                        arcname = f"{idx}/{rel}"
+                        rel = os.path.relpath(fpath, base).replace(os.sep, "/")
                         try:
-                            z.write(fpath, arcname)
+                            z.write(fpath, f"{idx}/{rel}")
+                            count += 1
                         except Exception as e:
-                            log_append(log_widget, f"⚠ Skipped {fpath}: {e}")
-            else:
+                            skipped += 1
+                            log(f"Skipped {fpath}: {e}")
+            elif os.path.isfile(base):
                 records.append({"index": idx, "type": "file", "base": base})
-                rel = os.path.basename(base)
-                arcname = f"{idx}/{rel}"
                 try:
-                    z.write(base, arcname)
+                    z.write(base, f"{idx}/{os.path.basename(base)}")
+                    count += 1
                 except Exception as e:
-                    log_append(log_widget, f"⚠ Skipped {base}: {e}")
-
-        meta = {"game": game_name, "paths": records}
-        z.writestr("__pcsm_paths.json", json.dumps(meta, ensure_ascii=False, indent=2))
-
-    log_append(log_widget, "✓ Backup complete.")
-    return zip_path
-
-
-# -----------------------------
-# Search for save paths
-# -----------------------------
-def find_save_paths(game_name, log_widget):
-    cache = load_cache()
-    key = game_name.lower()
-
-    if key in cache and cache[key].get("hints"):
-        existing = enumerate_existing_paths(cache[key]["hints"])
-        if existing:
-            log_append(log_widget, f"Found cached paths for '{game_name}'.")
-            return existing, cache[key]["hints"]
-
-    log_append(log_widget, f"Searching PCGamingWiki for '{game_name}'…")
-    title = pcgw_search_title(game_name)
-    if not title:
-        return [], []
-
-    log_append(log_widget, f"→ Matched: {title}")
-
-    idx = pcgw_find_save_section_index(title)
-    if not idx:
-        return [], []
-
-    html = pcgw_get_save_section_html(title, idx)
-    hints = extract_windows_paths_from_html(html)
-
-    if not hints:
-        return [], []
-
-    existing = enumerate_existing_paths(hints)
-
-    cache[key] = {"hints": hints}
-    save_cache(cache)
-
-    return existing, hints
+                    skipped += 1
+                    log(f"Skipped {base}: {e}")
+        meta = {
+            "game": game_name, "paths": records, "created": datetime.datetime.now().isoformat(timespec="seconds"),
+            "app": APP_TITLE, "files": count,
+        }
+        z.writestr(META_NAME, json.dumps(meta, ensure_ascii=False, indent=2))
+    log(f"Backup complete: {count} file(s)" + (f", {skipped} skipped" if skipped else "") + ".")
+    return zip_path, count
 
 
+def read_backup_meta(zip_path):
+    with zipfile.ZipFile(zip_path, "r") as z:
+        try:
+            return json.loads(z.read(META_NAME).decode("utf-8"))
+        except KeyError:
+            raise RuntimeError("This ZIP wasn't made by PC Savegame Manager (no save-location data inside).")
 
-# -----------------------------
-# Loading (Modal) Window
-# -----------------------------
-class LoadingWindow:
-    """A simple modal loading window that can be shown from the UI thread."""
-    def __init__(self, root):
-        self.root = root
-        self.win = None
-        self.msg_var = tk.StringVar(value="Working...")
-        self._show_count = 0
 
-    def show(self, message="Working..."):
-        self._show_count += 1
-        self.msg_var.set(message)
-
-        # Already visible -> just update text
-        if self.win and self.win.winfo_exists():
+def plan_restore(zip_path):
+    """-> (meta, [(ZipInfo, destination)], [existing destinations])."""
+    meta = read_backup_meta(zip_path)
+    index_map = {p["index"]: p for p in meta.get("paths", [])}
+    if not index_map:
+        raise RuntimeError("The backup doesn't list any save locations.")
+    items, existing = [], []
+    with zipfile.ZipFile(zip_path, "r") as z:
+        for zi in z.infolist():
+            if zi.filename == META_NAME or zi.is_dir():
+                continue
+            parts = zi.filename.split("/", 1)
+            if len(parts) != 2:
+                continue
             try:
-                self.win.lift()
+                rec = index_map.get(int(parts[0]))
+            except ValueError:
+                continue
+            if not rec:
+                continue
+            base = os.path.normpath(rec["base"])
+            if rec["type"] == "dir":
+                dest = os.path.normpath(os.path.join(base, *parts[1].split("/")))
+                if not (dest.lower() + os.sep).startswith(base.lower().rstrip("\\/") + os.sep):
+                    continue  # refuse anything that would escape the save folder
+            else:
+                dest = base
+            items.append((zi, dest))
+            if os.path.exists(dest):
+                existing.append(dest)
+    return meta, items, existing
+
+
+def do_restore(zip_path, items):
+    count = 0
+    with zipfile.ZipFile(zip_path, "r") as z:
+        for zi, dest in items:
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            with z.open(zi) as src, open(dest, "wb") as dst:
+                shutil.copyfileobj(src, dst)
+            try:
+                ts = datetime.datetime(*zi.date_time).timestamp()
+                os.utime(dest, (ts, ts))
             except Exception:
                 pass
-            return
+            count += 1
+    return count
 
-        self.win = tk.Toplevel(self.root)
-        self.win.title("Working")
-        self.win.resizable(False, False)
-        self.win.transient(self.root)
-        self.win.attributes("-topmost", True)
-        self.win.protocol("WM_DELETE_WINDOW", lambda: None)  # disable close
 
-        pad = 14
-        wrap = ttk.Frame(self.win, padding=(pad, pad))
-        wrap.pack(fill="both", expand=True)
-
-        ttk.Label(wrap, textvariable=self.msg_var, font=("Segoe UI", 12, "bold")).pack(pady=(0, 10))
-
-        pb = ttk.Progressbar(wrap, mode="indeterminate", length=320)
-        pb.pack()
-        pb.start(10)
-
-        # Center it over the main window
-        self.root.update_idletasks()
-        self.win.update_idletasks()
-        rwx = self.root.winfo_rootx()
-        rwy = self.root.winfo_rooty()
-        rw = self.root.winfo_width()
-        rh = self.root.winfo_height()
-        ww = self.win.winfo_width()
-        wh = self.win.winfo_height()
-        x = rwx + (rw // 2) - (ww // 2)
-        y = rwy + (rh // 2) - (wh // 2)
-        self.win.geometry(f"{ww}x{wh}+{x}+{y}")
-
+def list_backups(backup_root):
+    out = []
+    if not os.path.isdir(backup_root):
+        return out
+    for path in glob.glob(os.path.join(backup_root, "*", "*.zip")):
         try:
-            self.win.grab_set()
+            st = os.stat(path)
+            try:
+                meta = read_backup_meta(path)
+            except Exception:
+                continue
+            game = meta.get("game") or os.path.basename(os.path.dirname(path))
+            out.append({"path": path, "game": game, "size": st.st_size, "mtime": st.st_mtime,
+                        "files": meta.get("files")})
+        except OSError:
+            pass
+    out.sort(key=lambda b: b["mtime"], reverse=True)
+    return out
+
+
+# -----------------------------------------------------------------------------
+# Cloud sync (junction into a Google Drive / OneDrive / Dropbox folder)
+# -----------------------------------------------------------------------------
+def merge_newer(src, dst, log):
+    """Copy files from src into dst when missing or newer. Never deletes."""
+    copied = 0
+    for root, _dirs, files in os.walk(src):
+        rel = os.path.relpath(root, src)
+        tdir = dst if rel == "." else os.path.join(dst, rel)
+        os.makedirs(tdir, exist_ok=True)
+        for f in files:
+            s, d = os.path.join(root, f), os.path.join(tdir, f)
+            try:
+                if not os.path.exists(d) or os.path.getmtime(s) > os.path.getmtime(d) + 1:
+                    shutil.copy2(s, d)
+                    copied += 1
+            except Exception as e:
+                log(f"Couldn't copy {s}: {e}")
+    return copied
+
+
+def create_junction(link, target):
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    r = subprocess.run(["cmd", "/c", "mklink", "/J", link, target], capture_output=True, text=True,
+                       creationflags=flags)
+    if r.returncode != 0 or not os.path.exists(link):
+        try:
+            import _winapi
+            _winapi.CreateJunction(target, link)
+        except Exception:
+            msg = (r.stderr or r.stdout or "").strip()
+            raise RuntimeError(f"Windows couldn't create the link. {msg}".strip())
+
+
+def link_to_cloud(save_path, cloud_path, log):
+    save_path = os.path.normpath(save_path)
+    cloud_path = os.path.normpath(cloud_path)
+    sl, cl = save_path.lower(), cloud_path.lower()
+    if sl == cl or cl.startswith(sl + os.sep) or sl.startswith(cl + os.sep):
+        raise RuntimeError("The save folder and the cloud folder can't be inside each other.")
+    if is_junction(save_path):
+        tgt = junction_target(save_path)
+        if tgt and os.path.normcase(os.path.normpath(tgt)) == os.path.normcase(cloud_path):
+            return "already"
+        raise RuntimeError(f"The save folder is already linked to another folder:\n{tgt or '(unknown)'}")
+
+    backup_path = save_path + "_backup"
+    if os.path.exists(backup_path):
+        raise RuntimeError(f"'{backup_path}' already exists. Rename or move it first, so nothing gets overwritten.")
+
+    # 1. Copy saves into the cloud folder first (newer file wins, nothing deleted)
+    n = merge_newer(save_path, cloud_path, log)
+    log(f"Copied {n} file(s) into the cloud folder.")
+    # 2. Keep the original folder as <name>_backup
+    os.rename(save_path, backup_path)
+    log(f"Kept the original folder as {backup_path}")
+    # 3. Link the old path to the cloud folder; undo the rename if it fails
+    try:
+        create_junction(save_path, cloud_path)
+    except Exception:
+        try:
+            os.rename(backup_path, save_path)
         except Exception:
             pass
+        raise
+    log(f"Linked {save_path} → {cloud_path}")
+    return "linked"
+
+
+def unlink_from_cloud(save_path, log):
+    save_path = os.path.normpath(save_path)
+    if not is_junction(save_path):
+        raise RuntimeError("This save folder isn't linked to a cloud folder.")
+    cloud = junction_target(save_path)
+    backup_path = save_path + "_backup"
+    os.rmdir(save_path)  # removes only the link, never the cloud files
+    if os.path.isdir(backup_path):
+        os.rename(backup_path, save_path)
+    else:
+        os.makedirs(save_path, exist_ok=True)
+    if cloud and os.path.isdir(cloud):
+        n = merge_newer(cloud, save_path, log)
+        log(f"Brought back {n} newer file(s) from the cloud folder.")
+    return cloud
+
+
+# -----------------------------------------------------------------------------
+# Look & feel
+# -----------------------------------------------------------------------------
+C = {
+    "bg": "#15161a", "side": "#0f1013", "card": "#1d1e24", "card2": "#25262e", "field": "#121317",
+    "border": "#2c2d36", "text": "#ebebee", "muted": "#9a9ba5", "faint": "#6c6d77",
+    "accent": "#2b8159", "accent_hi": "#34996b", "accent_lo": "#1d4a37", "sel": "#1f4b39",
+    "danger": "#d0584f", "warn": "#d9a441", "link": "#5fb98e",
+}
+
+
+def pick_font_family(root):
+    fams = set(tkfont.families(root))
+    for f in ("Segoe UI Variable Text", "Segoe UI", "Inter", "Noto Sans", "DejaVu Sans"):
+        if f in fams:
+            return f
+    return "TkDefaultFont"
+
+
+def pick_icon_family(root):
+    fams = set(tkfont.families(root))
+    for f in ("Segoe Fluent Icons", "Segoe MDL2 Assets"):
+        if f in fams:
+            return f
+    return None
+
+
+ICONS = {  # Segoe Fluent / MDL2 glyph, fallback text
+    "backup": ("\uE896", "⇩"), "restore": ("\uE777", "↺"), "cloud": ("\uE753", "☁"),
+    "about": ("\uE946", "ⓘ"),
+}
+
+
+def enable_windows_dpi():
+    if IS_WINDOWS:
+        try:
+            import ctypes
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
+            pass
+
+
+def dark_title_bar(win):
+    if not IS_WINDOWS:
+        return
+    try:
+        import ctypes
+        win.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(win.winfo_id())
+        val = ctypes.c_int(1)
+        for attr in (20, 19):
+            if ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(val), ctypes.sizeof(val)) == 0:
+                break
+    except Exception:
+        pass
+
+
+def resource_path(rel):
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, rel)
+
+
+def apply_theme(root, fam):
+    st = ttk.Style(root)
+    st.theme_use("clam")
+
+    def F(size=10, w="normal"):
+        return (fam, size, w)
+
+    line = tkfont.Font(root, font=F(10)).metrics("linespace")
+
+    st.configure(".", background=C["bg"], foreground=C["text"], fieldbackground=C["field"],
+                 bordercolor=C["border"], lightcolor=C["border"], darkcolor=C["border"],
+                 troughcolor=C["card2"], focuscolor=C["accent"], font=F(10),
+                 selectbackground=C["sel"], selectforeground="white", insertcolor=C["text"])
+    st.configure("TFrame", background=C["bg"])
+    st.configure("Card.TFrame", background=C["card"])
+    st.configure("TLabel", background=C["bg"], foreground=C["text"])
+    st.configure("Card.TLabel", background=C["card"])
+    st.configure("Muted.TLabel", foreground=C["muted"])
+    st.configure("CardMuted.TLabel", background=C["card"], foreground=C["muted"])
+    st.configure("CardTitle.TLabel", background=C["card"], font=F(11, "bold"))
+    st.configure("H1.TLabel", font=F(20, "bold"))
+    st.configure("Sub.TLabel", foreground=C["muted"], font=F(10))
+
+    st.configure("TButton", background=C["card2"], foreground=C["text"], bordercolor=C["border"],
+                 lightcolor=C["card2"], darkcolor=C["card2"], padding=(14, 7), relief="flat", font=F(10))
+    st.map("TButton",
+           background=[("disabled", C["card"]), ("pressed", C["border"]), ("active", "#30313b")],
+           lightcolor=[("active", "#30313b")], darkcolor=[("active", "#30313b")],
+           foreground=[("disabled", C["faint"])])
+    st.configure("Accent.TButton", background=C["accent"], foreground="white", bordercolor=C["accent"],
+                 lightcolor=C["accent"], darkcolor=C["accent"], font=F(10, "bold"))
+    st.map("Accent.TButton",
+           background=[("disabled", C["accent_lo"]), ("pressed", "#236b4a"), ("active", C["accent_hi"])],
+           lightcolor=[("disabled", C["accent_lo"]), ("active", C["accent_hi"])],
+           darkcolor=[("disabled", C["accent_lo"]), ("active", C["accent_hi"])],
+           bordercolor=[("disabled", C["accent_lo"]), ("active", C["accent_hi"])],
+           foreground=[("disabled", "#8fb5a3")])
+
+    st.configure("TEntry", fieldbackground=C["field"], foreground=C["text"], bordercolor=C["border"],
+                 lightcolor=C["field"], darkcolor=C["field"], padding=(10, 7), insertcolor=C["text"])
+    st.map("TEntry", bordercolor=[("focus", C["accent"])], lightcolor=[("focus", C["accent"])],
+           darkcolor=[("focus", C["accent"])])
+    st.configure("Search.TEntry", padding=(12, 10))
+
+    st.configure("Treeview", background=C["field"], fieldbackground=C["field"], foreground=C["text"],
+                 rowheight=line + 14, borderwidth=0, relief="flat")
+    st.map("Treeview", background=[("selected", C["sel"])], foreground=[("selected", "white")])
+    st.configure("Treeview.Heading", background=C["card2"], foreground=C["muted"], relief="flat",
+                 borderwidth=0, padding=(8, 6), font=F(9, "bold"))
+    st.map("Treeview.Heading", background=[("active", C["border"])])
+    st.layout("Treeview", [("Treeview.treearea", {"sticky": "nswe"})])
+
+    for orient in ("Vertical", "Horizontal"):
+        st.configure(f"{orient}.TScrollbar", background=C["card2"], troughcolor=C["field"],
+                     bordercolor=C["field"], arrowcolor=C["muted"], lightcolor=C["card2"],
+                     darkcolor=C["card2"], gripcount=0, arrowsize=12)
+        st.map(f"{orient}.TScrollbar", background=[("active", C["border"])])
+    st.configure("Horizontal.TProgressbar", background=C["accent"], troughcolor=C["card2"],
+                 bordercolor=C["card2"], lightcolor=C["accent"], darkcolor=C["accent"], thickness=4)
+
+    # Classic Tk widgets only; a global "*Font" would override the ttk styles above
+    for cls in ("Label", "Listbox", "Text", "Button", "Message"):
+        root.option_add(f"*{cls}.Font", F(10))
+    return F
+
+
+def card(parent, title=None, subtitle=None, padding=16):
+    outer = tk.Frame(parent, bg=C["card"], highlightthickness=1, highlightbackground=C["border"],
+                     highlightcolor=C["border"], bd=0)
+    inner = ttk.Frame(outer, style="Card.TFrame", padding=padding)
+    inner.pack(fill="both", expand=True)
+    if title:
+        ttk.Label(inner, text=title, style="CardTitle.TLabel").pack(anchor="w")
+    if subtitle:
+        ttk.Label(inner, text=subtitle, style="CardMuted.TLabel").pack(anchor="w", pady=(2, 0))
+    return outer, inner
+
+
+def link_label(parent, text, url_or_cmd, bg, font):
+    lbl = tk.Label(parent, text=text, fg=C["link"], bg=bg, cursor="hand2", font=font)
+    cmd = url_or_cmd if callable(url_or_cmd) else (lambda: webbrowser.open(url_or_cmd))
+    lbl.bind("<Button-1>", lambda e: cmd())
+    lbl.bind("<Enter>", lambda e: lbl.config(fg=C["accent_hi"]))
+    lbl.bind("<Leave>", lambda e: lbl.config(fg=C["link"]))
+    return lbl
+
+
+def make_tree(parent, columns, height=8, selectmode="extended"):
+    wrap = tk.Frame(parent, bg=C["field"], highlightthickness=1, highlightbackground=C["border"])
+    tree = ttk.Treeview(wrap, columns=[c[0] for c in columns], show="headings", height=height,
+                        selectmode=selectmode)
+    for cid, title, width, stretch, anchor in columns:
+        tree.heading(cid, text=title, anchor=anchor)
+        tree.column(cid, width=px(width), stretch=stretch, anchor=anchor)
+    sb = ttk.Scrollbar(wrap, orient="vertical", command=tree.yview)
+    tree.configure(yscrollcommand=sb.set)
+    sb.pack(side="right", fill="y")
+    tree.pack(side="left", fill="both", expand=True)
+    tree.tag_configure("odd", background="#17181d")
+    return wrap, tree
+
+
+# -----------------------------------------------------------------------------
+# Autocomplete dropdown
+# -----------------------------------------------------------------------------
+class Autocomplete:
+    """Dropdown under an Entry. Focus stays in the entry; arrows move the highlight."""
+
+    IGNORE = {"Up", "Down", "Return", "KP_Enter", "Escape", "Tab", "Shift_L", "Shift_R", "Control_L",
+              "Control_R", "Alt_L", "Alt_R", "Left", "Right", "Home", "End", "Caps_Lock"}
+
+    def __init__(self, app, entry, fetch, on_pick, font):
+        self.app, self.entry, self.fetch, self.on_pick = app, entry, fetch, on_pick
+        self.frame = None
+        self.lb = None
+        self.items = []
+        self.after_id = None
+        self.seq = 0
+        self.font = font
+        self.suppress = False
+        entry.bind("<KeyRelease>", self._on_key, add="+")
+        entry.bind("<Down>", lambda e: self._move(1))
+        entry.bind("<Up>", lambda e: self._move(-1))
+        entry.bind("<Return>", self._on_return)
+        entry.bind("<Escape>", lambda e: self.hide())
+        entry.bind("<FocusOut>", lambda e: app.after(150, self._maybe_hide), add="+")
+
+    def _on_key(self, e):
+        if e.keysym in self.IGNORE or self.suppress:
+            return
+        self.refresh()
+
+    def refresh(self, delay=120):
+        if self.after_id:
+            self.app.after_cancel(self.after_id)
+            self.after_id = None
+        q = self.app.game_text()
+        if len(q) < 2:
+            self.hide()
+            return
+        self.seq += 1
+        seq = self.seq
+        self.after_id = self.app.after(delay, lambda: self.fetch(q, lambda res: self._show(res, q, seq)))
+
+    def _show(self, results, query, seq):
+        self.after_id = None
+        if seq != self.seq or self.app.game_text() != query:
+            return
+        if not results or self.app.focus_get() is not self.entry:
+            self.hide()
+            return
+        self.items = results
+        if self.frame is None:
+            self.frame = tk.Frame(self.app, bg=C["border"], bd=0)
+            self.lb = tk.Listbox(self.frame, bg=C["card2"], fg=C["text"], bd=0, highlightthickness=0,
+                                 selectbackground=C["accent"], selectforeground="white",
+                                 activestyle="none", font=self.font, exportselection=False)
+            self.lb.pack(fill="both", expand=True, padx=1, pady=1)
+            self.lb.bind("<ButtonRelease-1>", self._on_click)
+            self.lb.bind("<Motion>", self._on_motion)
+        self.lb.delete(0, "end")
+        for r in results:
+            self.lb.insert("end", "  " + r)
+        self.lb.configure(height=min(10, len(results)))
+        x = self.entry.winfo_rootx() - self.app.winfo_rootx()
+        y = self.entry.winfo_rooty() - self.app.winfo_rooty() + self.entry.winfo_height() + 2
+        self.frame.place(x=x, y=y, width=self.entry.winfo_width())
+        self.frame.lift()
+
+    def visible(self):
+        return self.frame is not None and self.frame.winfo_ismapped()
 
     def hide(self):
-        self._show_count = max(0, self._show_count - 1)
-        if self._show_count > 0:
-            return
-        if self.win and self.win.winfo_exists():
+        if self.after_id:
             try:
-                self.win.grab_release()
+                self.app.after_cancel(self.after_id)
             except Exception:
                 pass
-            try:
-                self.win.destroy()
-            except Exception:
-                pass
-        self.win = None
+            self.after_id = None
+        self.seq += 1
+        if self.frame is not None:
+            self.frame.place_forget()
+
+    def _maybe_hide(self):
+        f = self.app.focus_get()
+        if f is not self.entry and f is not self.lb:
+            self.hide()
+
+    def contains(self, widget):
+        return widget is not None and (widget is self.entry or widget is self.lb or widget is self.frame)
+
+    def _move(self, d):
+        if not self.visible():
+            self.refresh(delay=0)
+            return "break"
+        n = self.lb.size()
+        cur = self.lb.curselection()
+        i = (cur[0] + d) if cur else (0 if d > 0 else n - 1)
+        i = max(0, min(n - 1, i))
+        self.lb.selection_clear(0, "end")
+        self.lb.selection_set(i)
+        self.lb.see(i)
+        return "break"
+
+    def _on_motion(self, e):
+        i = self.lb.nearest(e.y)
+        self.lb.selection_clear(0, "end")
+        self.lb.selection_set(i)
+
+    def _on_return(self, e):
+        if self.visible() and self.lb.curselection():
+            self._pick(self.lb.curselection()[0])
+        else:
+            self.hide()
+            self.app.on_find()
+        return "break"
+
+    def _on_click(self, e):
+        i = self.lb.nearest(e.y)
+        if 0 <= i < len(self.items):
+            self._pick(i)
+
+    def _pick(self, i):
+        val = self.items[i]
+        self.suppress = True
+        self.app.set_game_text(val)
+        self.entry.icursor("end")
+        self.hide()
+        self.entry.focus_set()
+        self.app.after(50, lambda: setattr(self, "suppress", False))
+        self.on_pick(val)
 
 
-# -----------------------------
-# Main App
-# -----------------------------
+# -----------------------------------------------------------------------------
+# Main application
+# -----------------------------------------------------------------------------
 class App(tk.Tk):
     def __init__(self):
+        enable_windows_dpi()
         super().__init__()
-
+        self.withdraw()
+        global SCALE
+        SCALE = max(1.0, self.winfo_fpixels("1i") / 96.0) if IS_WINDOWS else 1.0
         self.title(APP_TITLE)
-        self.geometry("1000x650")
-        self.minsize(1000, 620)
-        set_app_icon(self)
-
-        # =============================
-        # Global UI Styling (Option A)
-        # =============================
-        style = ttk.Style(self)
-
-        style.configure("TNotebook.Tab", padding=(20, 12), font=("Segoe UI", 12, "bold"))
-        style.configure("TLabel", font=("Segoe UI", 12))
-        style.configure("TEntry", font=("Segoe UI", 12))
-        style.configure("Big.TButton", padding=(14, 10), font=("Segoe UI", 12, "bold"))
-
-        self.option_add("*TCombobox*Listbox.font", ("Segoe UI", 12))
-        self.option_add("*Font", ("Segoe UI", 12))
-
-        # =============================
-        # Load cache
-        # =============================
-        cache = load_cache()
-        last_dir = cache.get("last_backup_dir", DEFAULT_BACKUP_DIR)
-        self.backup_dir = tk.StringVar(value=last_dir)
-
-        self.suggestion_box = None
-        self.suggest_after_id = None
-        self.found_paths = []
-        self.loading = LoadingWindow(self)
-
-        self.suggest_seq = 0
-        self.last_suggest_query = ""
-        self.suppress_suggestions = False
-
-        # Header
-        self.build_header()
-
-        # Notebook
-        self.notebook = ttk.Notebook(self)
-        self.tab_backup = ttk.Frame(self.notebook, padding=15)
-        self.tab_restore = ttk.Frame(self.notebook, padding=15)
-        self.tab_google = ttk.Frame(self.notebook, padding=15)
-        self.tab_about = ttk.Frame(self.notebook, padding=15)
-
-        self.notebook.add(self.tab_backup, text="Backup")
-        self.notebook.add(self.tab_restore, text="Restore")
-        self.notebook.add(self.tab_google, text="Sync with Google Drive")
-        self.notebook.add(self.tab_about, text="About")
-        self.notebook.pack(fill="both", expand=True, padx=10, pady=10)
-
-        self.notebook.bind("<<NotebookTabChanged>>", self.on_tab_changed)
-
-        # Hide suggestions when clicking anywhere else (forces focus out)
-        self.bind_all("<Button-1>", self._any_click_force_focus_out, add="+")
-
-        # Build tabs (game_entry is created in build_backup_tab)
-        self.build_backup_tab()
-        self.build_restore_tab()
-        self.build_google_tab()
-        self.build_about_tab()
-
-        # NOW bind the entry focus/click to refresh suggestions again
-        if hasattr(self, "game_entry") and self.game_entry is not None:
-            self.game_entry.bind("<FocusIn>", self._entry_refocus_check_suggestions, add="+")
-            self.game_entry.bind("<Button-1>", self._entry_refocus_check_suggestions, add="+")
-
-        # Center + auto-check for updates
-        self.after(100, self.center)
-        self.after(1200, self.check_latest_app_version_async)
-
-
-    def _any_click_force_focus_out(self, event):
-        # If game_entry not created yet, do nothing
-        if not hasattr(self, "game_entry") or self.game_entry is None:
-            return
-
-        clicked = None
+        self.configure(bg=C["bg"])
         try:
-            clicked = self.winfo_containing(event.x_root, event.y_root)
+            ico = resource_path("logo.ico")
+            if IS_WINDOWS and os.path.exists(ico):
+                self.iconbitmap(default=ico)
+            else:
+                self._icon_img = tk.PhotoImage(file=resource_path("logo.png")).subsample(16, 16)
+                self.iconphoto(True, self._icon_img)
         except Exception:
             pass
 
-        # If click is on entry or on suggestion box, keep it
-        if clicked is self.game_entry or clicked is self.suggestion_box:
-            return
+        self.fam = pick_font_family(self)
+        self.icon_fam = pick_icon_family(self)
+        self.F = apply_theme(self, self.fam)
 
-        # Force focus away from entry
-        try:
-            if clicked is not None:
-                clicked.focus_set()
-            else:
-                self.focus_set()
-        except Exception:
-            self.focus_set()
+        self.settings = Settings()
+        self.backup_dir = tk.StringVar(value=self.settings.get("backup_dir", DEFAULT_BACKUP_DIR))
+        self.index = None
+        self.index_error = ""
+        self.found_paths = []
+        self.found_game = ""
+        self.busy = 0
+        self.busy_widgets = []
+        self.log_q = queue.Queue()
+        self.current_page = None
 
-        # Hide suggestions immediately
-        self.destroy_suggestion_box()
+        self._build_layout()
+        self.show_page("backup")
 
-
-    def _entry_refocus_check_suggestions(self, event=None):
-        # Delay so focus is applied first
-        self.after(1, self._entry_refocus_check_suggestions_now)
-
-
-    def _entry_refocus_check_suggestions_now(self):
-        # Only show on Backup tab (index 0)
-        try:
-            if self.notebook.index("current") != 0:
-                return
-        except Exception:
-            return
-
-        txt = self.game_entry.get().strip()
-
-        # Always hide first
-        self.destroy_suggestion_box()
-
-        # Re-check name again (fresh)
-        if len(txt) < 2:
-            return
-
-        class _E:
-            keysym = ""
-
-        self.on_game_typed(_E())
-
-
-    # -------------------------
-    # Header with logo + title
-    # -------------------------
-    def build_header(self):
-        header = ttk.Frame(self, padding=(10, 10))
-        header.pack(fill="x")
-
-        # Load header PNG logo (scaled automatically)
-        logo_png = resource_path("logo.png")
-        if os.path.exists(logo_png):
-            try:
-                orig = tk.PhotoImage(file=logo_png)
-
-                target_h = 40  # final height of the header icon
-                orig_h = orig.height()
-                orig_w = orig.width()
-
-                # compute scale (subsample requires integers)
-                scale = max(1, orig_h // target_h)
-
-                self.header_logo = orig.subsample(scale, scale)
-                tk.Label(header, image=self.header_logo).pack(side="left", padx=(0, 10))
-            except:
-                pass
-
-        ttk.Label(
-            header,
-            text=APP_TITLE,
-            font=("Segoe UI", 18, "bold")
-        ).pack(side="left")
-
-    def center(self):
         self.update_idletasks()
-        w, h = self.winfo_width(), self.winfo_height()
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
-        x = (sw // 2) - (w // 2)
-        y = (sh // 2) - (h // 2)
-        self.geometry(f"{w}x{h}+{x}+{y}")
+        w, h = min(px(1120), int(sw * 0.92)), min(px(760), int(sh * 0.88))
+        self.minsize(min(px(980), w), min(px(640), h))
+        self.geometry(f"{w}x{h}+{max(0, (sw - w) // 2)}+{max(0, (sh - h) // 3)}")
+        self.deiconify()
+        dark_title_bar(self)
 
-    # -----------------------------
-    # Async helpers + loading
-    # -----------------------------
-    def run_async(self, loading_text, work_fn, on_success=None, on_error=None, show_loading=True):
-        """Run work_fn() in a daemon thread; marshal callbacks back to the UI thread."""
-        if show_loading:
-            self.loading.show(loading_text)
+        self.bind_all("<Button-1>", self._global_click, add="+")
+        self.bind("<Configure>", lambda e: self.ac.hide() if e.widget is self else None, add="+")
+        self.after(100, self._drain_log)
+        self.after(50, self.load_index)
+        self.after(2500, self.check_latest_app_version_async)
 
-        def _worker():
+    # ------------------------------------------------------------- utilities
+    def log(self, text):
+        """Thread-safe: workers call this; the UI thread writes it out."""
+        self.log_q.put(f"{datetime.datetime.now():%H:%M:%S}  {text}")
+
+    def _drain_log(self):
+        lines = []
+        try:
+            while True:
+                lines.append(self.log_q.get_nowait())
+        except queue.Empty:
+            pass
+        if lines:
+            self.log_text.config(state="normal")
+            for ln in lines:
+                self.log_text.insert("end", ln + "\n")
+            self.log_text.see("end")
+            self.log_text.config(state="disabled")
+        self.after(100, self._drain_log)
+
+    def status(self, text, kind="info"):
+        color = {"info": C["muted"], "ok": C["link"], "warn": C["warn"], "error": C["danger"]}[kind]
+        self.status_lbl.config(text=text, fg=color)
+
+    def run_async(self, label, work, on_ok=None, on_err=None):
+        self.busy += 1
+        self._set_busy(True)
+        self.status(label)
+
+        def worker():
             try:
-                result = work_fn()
+                res = work()
             except Exception as e:
                 tb = traceback.format_exc()
-
-                def _err():
-                    if show_loading:
-                        self.loading.hide()
-                    if on_error:
-                        on_error(e, tb)
-                    else:
-                        messagebox.showerror("Error", str(e))
-
-                self.after(0, _err)
+                self.after(0, lambda: self._done(False, (e, tb), on_ok, on_err))
             else:
-                def _ok():
-                    if show_loading:
-                        self.loading.hide()
-                    if on_success:
-                        on_success(result)
-                self.after(0, _ok)
+                self.after(0, lambda: self._done(True, res, on_ok, on_err))
 
-        threading.Thread(target=_worker, daemon=True).start()
+        threading.Thread(target=worker, daemon=True).start()
 
-    def on_tab_changed(self, event=None):
-        # Hide suggestions when switching tabs + invalidate any pending suggestion worker
-        self.suggest_seq += 1
-        if self.suggest_after_id:
+    def _done(self, ok, payload, on_ok, on_err):
+        self.busy = max(0, self.busy - 1)
+        if not self.busy:
+            self._set_busy(False)
+            self.status("Ready")
+        if ok:
+            if on_ok:
+                on_ok(payload)
+        else:
+            e, _tb = payload
+            msg = describe_net_error(e)
+            self.log(f"Error: {msg}")
+            self.status(f"Error: {msg}", "error")
+            if on_err:
+                on_err(e)
+            else:
+                messagebox.showerror(APP_NAME, msg, parent=self)
+
+    def _set_busy(self, on):
+        if on:
+            self.progress.pack(side="right", padx=(0, 14))
+            self.progress.start(12)
+        else:
+            self.progress.stop()
+            self.progress.pack_forget()
+        for w in self.busy_widgets:
             try:
-                self.after_cancel(self.suggest_after_id)
+                if w.winfo_exists():
+                    w.state(["disabled"] if on else ["!disabled"])
             except Exception:
                 pass
-            self.suggest_after_id = None
-        self.destroy_suggestion_box()
+        if not on:
+            self._update_backup_btn()
 
+    def icon(self, key):
+        glyph, fallback = ICONS[key]
+        return (glyph, (self.icon_fam, 13)) if self.icon_fam else (fallback, self.F(13))
 
-    # -----------------------------
-    # BACKUP TAB
-    # -----------------------------
-    def build_backup_tab(self):
-        frame = ttk.Frame(self.tab_backup, padding=12)
-        frame.pack(fill="both", expand=True)
+    def _global_click(self, e):
+        if hasattr(self, "ac") and not self.ac.contains(e.widget):
+            self.ac.hide()
 
-        # Row 1: Game name + Find + Backup
-        row1 = ttk.Frame(frame)
-        row1.pack(fill="x", pady=8)
+    # ----------------------------------------------------------------- layout
+    def _build_layout(self):
+        root = tk.Frame(self, bg=C["bg"])
+        root.pack(fill="both", expand=True)
 
-        ttk.Label(row1, text="Game name:").pack(side="left")
-        self.game_entry = ttk.Entry(row1)
-        self.game_entry.pack(side="left", fill="x", expand=True, padx=8)
-        self.game_entry.bind("<KeyRelease>", self.on_game_typed)
-        self.game_entry.bind("<Down>", self.on_entry_down)
-        self.game_entry.bind("<Return>", self.on_entry_return)
-        self.game_entry.bind("<FocusOut>", self.on_game_entry_focus_out)
+        side = tk.Frame(root, bg=C["side"], width=px(230))
+        side.pack(side="left", fill="y")
+        side.pack_propagate(False)
 
-        ttk.Button(
-            row1,
-            text="Find Save Paths",
-            command=self.on_find_paths,
-            style="Big.TButton"
-        ).pack(side="left", padx=6)
+        brand = tk.Frame(side, bg=C["side"])
+        brand.pack(fill="x", padx=18, pady=(22, 26))
+        try:
+            img = tk.PhotoImage(file=resource_path("logo.png"))
+            self._logo = img.subsample(max(1, img.height() // 40))
+            tk.Label(brand, image=self._logo, bg=C["side"]).pack(side="left", padx=(0, 10))
+        except Exception:
+            pass
+        tb = tk.Frame(brand, bg=C["side"])
+        tb.pack(side="left")
+        tk.Label(tb, text="PC Savegame", bg=C["side"], fg=C["text"], font=self.F(12, "bold")).pack(anchor="w")
+        tk.Label(tb, text="Manager", bg=C["side"], fg=C["muted"], font=self.F(10)).pack(anchor="w")
 
-        self.backup_btn = ttk.Button(
-            row1,
-            text="Backup Files",
-            command=self.on_backup,
-            state="disabled",
-            style="Big.TButton"
-        )
-        self.backup_btn.pack(side="left")
+        self.nav = {}
+        for key, label in (("backup", "Backup"), ("restore", "Restore"), ("cloud", "Cloud Sync"),
+                           ("about", "About")):
+            self._nav_item(side, key, label)
 
-        # Row 2: Backup folder
-        row2 = ttk.Frame(frame)
-        row2.pack(fill="x", pady=8)
+        foot = tk.Frame(side, bg=C["side"])
+        foot.pack(side="bottom", fill="x", padx=18, pady=16)
+        tk.Label(foot, text="GAME DATABASE", bg=C["side"], fg=C["faint"], font=self.F(8, "bold")).pack(anchor="w")
+        self.db_lbl = tk.Label(foot, text="Loading…", bg=C["side"], fg=C["muted"], font=self.F(9),
+                               justify="left", wraplength=px(190), anchor="w")
+        self.db_lbl.pack(anchor="w", pady=(4, 2), fill="x")
+        link_label(foot, "Update now", lambda: self.load_index(force=True), C["side"], self.F(9)).pack(anchor="w")
 
-        ttk.Label(row2, text="Backup folder:").pack(side="left")
-        ttk.Entry(row2, textvariable=self.backup_dir).pack(side="left", fill="x", expand=True, padx=8)
-        ttk.Button(row2, text="Browse…", command=self.on_browse, style="Big.TButton").pack(side="left")
+        main = tk.Frame(root, bg=C["bg"])
+        main.pack(side="left", fill="both", expand=True)
 
-        # Split: detected paths + log
-        paned = ttk.Panedwindow(frame, orient="vertical")
-        paned.pack(fill="both", expand=True)
+        status = tk.Frame(main, bg=C["side"], height=px(34))
+        status.pack(fill="x", side="bottom")
+        status.pack_propagate(False)
+        self.status_lbl = tk.Label(status, text="Ready", bg=C["side"], fg=C["muted"], font=self.F(9), anchor="w")
+        self.status_lbl.pack(side="left", padx=14, fill="x", expand=True)
+        self.progress = ttk.Progressbar(status, mode="indeterminate", length=px(160))
 
-        paths_box = ttk.Labelframe(paned, text="Detected Save Paths")
-        self.paths_list = tk.Listbox(paths_box, height=8)
-        self.paths_list.pack(fill="both", expand=True, padx=8, pady=8)
-        self.paths_list.bind("<Double-Button-1>", self.open_selected_path)
-        paned.add(paths_box, weight=1)
+        self.pages = {}
+        self.page_host = tk.Frame(main, bg=C["bg"])
+        self.page_host.pack(fill="both", expand=True, padx=28, pady=(22, 12))
 
-        log_box = ttk.Labelframe(paned, text="Log")
-        self.log = tk.Text(log_box, state="disabled", wrap="word", height=10)
-        self.log.pack(fill="both", expand=True, padx=8, pady=8)
-        paned.add(log_box, weight=1)
+        self._build_backup_page()
+        self._build_restore_page()
+        self._build_cloud_page()
+        self._build_about_page()
 
-    # -----------------------------
-    # RESTORE TAB
-    # -----------------------------
-    def build_restore_tab(self):
-        frame = ttk.Frame(self.tab_restore, padding=12)
-        frame.pack(fill="both", expand=True)
+    def _nav_item(self, side, key, label):
+        row = tk.Frame(side, bg=C["side"], cursor="hand2")
+        row.pack(fill="x", padx=10, pady=2)
+        bar = tk.Frame(row, bg=C["side"], width=3)
+        bar.pack(side="left", fill="y", pady=8)
+        glyph, gfont = self.icon(key)
+        ic = tk.Label(row, text=glyph, font=gfont, bg=C["side"], fg=C["muted"], width=2)
+        ic.pack(side="left", padx=(10, 6), pady=9)
+        tx = tk.Label(row, text=label, font=self.F(11), bg=C["side"], fg=C["muted"], anchor="w")
+        tx.pack(side="left", fill="x", expand=True)
+        parts = (row, ic, tx)
 
-        ttk.Label(frame, text="Backup ZIP file:").pack(anchor="w")
-        self.restore_zip = tk.StringVar()
-        row = ttk.Frame(frame)
-        row.pack(fill="x", pady=8)
-        ttk.Entry(row, textvariable=self.restore_zip).pack(side="left", fill="x", expand=True)
-        ttk.Button(row, text="Browse ZIP", command=self.browse_zip, style="Big.TButton").pack(side="left", padx=8)
+        def paint(hover=False):
+            sel = self.current_page == key
+            bg = "#1c1d23" if sel else ("#16171c" if hover else C["side"])
+            for p in parts:
+                p.config(bg=bg)
+            bar.config(bg=C["accent"] if sel else bg)
+            ic.config(fg=C["accent_hi"] if sel else (C["text"] if hover else C["muted"]))
+            tx.config(fg=C["text"] if sel or hover else C["muted"],
+                      font=self.F(11, "bold") if sel else self.F(11))
 
-        ttk.Label(
-            frame,
-            text="Restores files back to their original save locations stored in the backup metadata."
-        ).pack(anchor="w", pady=(10, 6))
+        for p in parts + (bar,):
+            p.bind("<Button-1>", lambda e: self.show_page(key))
+            p.bind("<Enter>", lambda e: paint(hover=True))
+            p.bind("<Leave>", lambda e: paint(hover=False))
+        self.nav[key] = paint
 
-        ttk.Button(
-            frame,
-            text="Restore Backup",
-            command=self.restore_backup,
-            style="Big.TButton"
-        ).pack(pady=10)
+    def show_page(self, key):
+        self.current_page = key
+        for p in self.pages.values():
+            p.pack_forget()
+        self.pages[key].pack(fill="both", expand=True)
+        for paint in self.nav.values():
+            paint()
+        if hasattr(self, "ac"):
+            self.ac.hide()
+        if key == "restore":
+            self.refresh_backups()
+        if key == "cloud":
+            self._cloud_check()
 
-    # -----------------------------
-    # GOOGLE CLOUD TAB
-    # -----------------------------
-    def build_google_tab(self):
-        frame = ttk.Frame(self.tab_google, padding=12)
-        frame.pack(fill="both", expand=True)
+    def _page(self, key, title, subtitle):
+        page = tk.Frame(self.page_host, bg=C["bg"])
+        self.pages[key] = page
+        ttk.Label(page, text=title, style="H1.TLabel").pack(anchor="w")
+        ttk.Label(page, text=subtitle, style="Sub.TLabel").pack(anchor="w", pady=(2, 16))
+        return page
 
-        # Save Game Folder
-        row1 = ttk.Frame(frame)
-        row1.pack(fill="x", pady=8)
-        ttk.Label(row1, text="Save Game Folder:").pack(side="left")
-        self.google_save_path = tk.StringVar()
-        ttk.Entry(row1, textvariable=self.google_save_path).pack(side="left", fill="x", expand=True, padx=8)
-        ttk.Button(row1, text="Browse…", command=self.browse_save_path, style="Big.TButton").pack(side="left")
+    def _placeholder(self, entry, text):
+        entry._ph_on = False
 
-        # Google Drive Folder
-        row2 = ttk.Frame(frame)
-        row2.pack(fill="x", pady=8)
-        ttk.Label(row2, text="Google Drive Sync Folder:").pack(side="left")
-        self.google_drive_path = tk.StringVar()
-        ttk.Entry(row2, textvariable=self.google_drive_path).pack(side="left", fill="x", expand=True, padx=8)
-        ttk.Button(row2, text="Browse…", command=self.browse_drive_path, style="Big.TButton").pack(side="left")
+        def show(_=None):
+            if not entry.get():
+                entry._ph_on = True
+                entry.insert(0, text)
+                entry.configure(foreground=C["faint"])
 
-        # Sync button
-        ttk.Button(
-            frame,
-            text="Sync Save to Cloud",
-            style="Big.TButton",
-            command=self.sync_backup_to_cloud
-        ).pack(pady=(16, 10))
+        def hide(_=None):
+            if entry._ph_on:
+                entry._ph_on = False
+                entry.delete(0, "end")
+                entry.configure(foreground=C["text"])
 
-        # =========================
-        # Scrollable instructions UI
-        # =========================
+        entry.bind("<FocusIn>", hide, add="+")
+        entry.bind("<FocusOut>", show, add="+")
+        show()
 
-        tips = ttk.Labelframe(frame, text="How to sync saves to Google Drive (Step-by-step)", padding=8)
-        tips.pack(fill="both", expand=True, padx=2, pady=(0, 10))
+    @staticmethod
+    def entry_value(entry):
+        return "" if getattr(entry, "_ph_on", False) else entry.get().strip()
 
-        # Canvas + Scrollbar
-        canvas = tk.Canvas(tips, highlightthickness=0)
-        vscroll = ttk.Scrollbar(tips, orient="vertical", command=canvas.yview)
-        canvas.configure(yscrollcommand=vscroll.set)
+    # ----------------------------------------------------------- backup page
+    def _build_backup_page(self):
+        page = self._page("backup", "Back up a game",
+                          "Type a game's name, find where it keeps its saves, and zip them up.")
 
-        vscroll.pack(side="right", fill="y")
-        canvas.pack(side="left", fill="both", expand=True)
+        outer, c = card(page)
+        outer.pack(fill="x")
+        row = ttk.Frame(c, style="Card.TFrame")
+        row.pack(fill="x")
+        self.game_entry = ttk.Entry(row, style="Search.TEntry", font=self.F(12))
+        self.game_entry.pack(side="left", fill="x", expand=True)
+        self._placeholder(self.game_entry, "Type a game name…   e.g. Hollow Knight")
+        self.find_btn = ttk.Button(row, text="Find saves", style="Accent.TButton", command=self.on_find)
+        self.find_btn.pack(side="left", padx=(10, 0), ipady=3)
+        self.scan_btn = ttk.Button(row, text="Scan my PC", command=self.on_scan)
+        self.scan_btn.pack(side="left", padx=(8, 0), ipady=3)
+        self.busy_widgets += [self.find_btn, self.scan_btn]
 
-        # The scrollable content frame (put labels inside this)
-        tips_body = ttk.Frame(canvas)
-        canvas_window = canvas.create_window((0, 0), window=tips_body, anchor="nw")
+        self.ac = Autocomplete(self, self.game_entry, self.fetch_suggestions, lambda v: self.on_find(),
+                               self.F(11))
+        self.match_lbl = ttk.Label(c, text="Suggestions appear as you type. Scan my PC finds every game "
+                                           "with saves on this computer.", style="CardMuted.TLabel")
+        self.match_lbl.pack(anchor="w", pady=(10, 0))
 
-        def _update_scrollregion(_=None):
-            canvas.configure(scrollregion=canvas.bbox("all"))
+        outer2, c2 = card(page, "Save locations", padding=(16, 14))
+        btns = ttk.Frame(c2, style="Card.TFrame")
+        btns.pack(side="bottom", fill="x")
+        wrap, self.paths_tree = make_tree(c2, [
+            ("path", "Location", 520, True, "w"), ("kind", "Type", 70, False, "w"),
+            ("files", "Files", 70, False, "e"), ("size", "Size", 90, False, "e"),
+        ], height=5)
+        wrap.pack(fill="both", expand=True, pady=(10, 10))
+        self.paths_tree.bind("<Double-1>", lambda e: self._open_selected_path())
+        self.empty_lbl = tk.Label(wrap, text="Search for a game to see where its saves are.",
+                                  bg=C["field"], fg=C["faint"], font=self.F(10))
+        self.empty_lbl.place(relx=0.5, rely=0.55, anchor="center")
 
-        def _resize_inner(_=None):
-            # Make inner frame match canvas width so text wraps correctly
-            canvas.itemconfigure(canvas_window, width=canvas.winfo_width())
+        ttk.Button(btns, text="Open", command=self._open_selected_path).pack(side="left")
+        ttk.Button(btns, text="Add folder…", command=self._add_folder).pack(side="left", padx=6)
+        ttk.Button(btns, text="Add file…", command=self._add_file).pack(side="left")
+        ttk.Button(btns, text="Remove", command=self._remove_paths).pack(side="left", padx=6)
 
-        tips_body.bind("<Configure>", _update_scrollregion)
-        canvas.bind("<Configure>", _resize_inner)
+        outer3, c3 = card(page, padding=(16, 12))
+        r = ttk.Frame(c3, style="Card.TFrame")
+        r.pack(fill="x")
+        ttk.Label(r, text="Backup folder", style="Card.TLabel").pack(side="left", padx=(0, 10))
+        ttk.Entry(r, textvariable=self.backup_dir).pack(side="left", fill="x", expand=True)
+        ttk.Button(r, text="Browse…", command=self.on_browse_backup_dir).pack(side="left", padx=(8, 0))
+        ttk.Button(r, text="Open", command=self._open_backup_root).pack(side="left", padx=(6, 0))
+        self.backup_btn = ttk.Button(r, text="Back up", style="Accent.TButton", command=self.on_backup)
+        self.backup_btn.pack(side="left", padx=(12, 0), ipadx=10)
+        self.backup_btn.state(["disabled"])
+        self.busy_widgets.append(self.backup_btn)
 
-        # Mouse wheel support (Windows)
-        def _on_mousewheel(e):
-            canvas.yview_scroll(int(-1 * (e.delta / 120)), "units")
+        logwrap = tk.Frame(page, bg=C["bg"])
+        tk.Label(logwrap, text="ACTIVITY", bg=C["bg"], fg=C["faint"], font=self.F(8, "bold")).pack(anchor="w")
+        self.log_text = tk.Text(logwrap, height=4, bg=C["side"], fg=C["muted"], bd=0, highlightthickness=0,
+                                font=("Consolas" if IS_WINDOWS else "DejaVu Sans Mono", 9), wrap="word",
+                                padx=10, pady=6, state="disabled", insertbackground=C["text"])
+        self.log_text.pack(fill="x", pady=(4, 0))
 
-        # Bind when mouse is over the instructions area
-        canvas.bind("<Enter>", lambda e: canvas.bind_all("<MouseWheel>", _on_mousewheel))
-        canvas.bind("<Leave>", lambda e: canvas.unbind_all("<MouseWheel>"))
+        # Bottom rows first, so the list is what shrinks on small windows
+        logwrap.pack(side="bottom", fill="x", pady=(12, 0))
+        outer3.pack(side="bottom", fill="x", pady=(14, 0))
+        outer2.pack(fill="both", expand=True, pady=(14, 0))
 
-        # ---- helper for steps (use tips_body now) ----
-        def _step(txt):
-            ttk.Label(tips_body, text=txt, wraplength=760, justify="left").pack(anchor="w", fill="x", pady=2)
+    def game_text(self):
+        return self.entry_value(self.game_entry)
 
-        # ---- clickable download link row (inside tips_body) ----
-        def _open_gdrive_download():
-            webbrowser.open("https://www.google.com/drive/download/")
+    def set_game_text(self, v):
+        if getattr(self.game_entry, "_ph_on", False):
+            self.game_entry._ph_on = False
+            self.game_entry.configure(foreground=C["text"])
+        self.game_entry.delete(0, "end")
+        self.game_entry.insert(0, v)
 
-        row_link = ttk.Frame(tips_body)
-        row_link.pack(anchor="w", fill="x", pady=(0, 4))
-
-        ttk.Label(row_link, text="1- Download and install ").pack(side="left")
-        link = tk.Label(
-            row_link,
-            text="Google Drive for desktop",
-            fg="#1a73e8",
-            cursor="hand2",
-            font=("Segoe UI", 9, "underline"),
-        )
-        link.pack(side="left")
-        link.bind("<Button-1>", lambda e: _open_gdrive_download())
-        ttk.Label(row_link, text=" then sign in.").pack(side="left")
-
-        # ---- your steps ----
-        _step(
-            "2- Create a NEW empty folder inside your Google Drive to store this game's saves (example: Google Drive\\PC Saves\\Elden Ring).")
-        _step("3- In this tab, select:")
-        _step("   • Save Game Folder: the ORIGINAL folder where the game currently saves.")
-        _step("   • Google Drive Sync Folder: the NEW folder you created inside Google Drive.")
-        _step("4- IMPORTANT: Run the app as Administrator (needed for the junction command: mklink /J).")
-        _step("5- Click 'Sync Save to Cloud'. The app will do these actions:")
-        _step("   • Rename your save folder to: <SaveFolder>_backup (only the first time).")
-        _step("   • Create a junction at the original save path pointing to your Google Drive folder.")
-        _step("   • Copy all existing save files from <SaveFolder>_backup into Google Drive.")
-        _step(
-            "6- After that, the game still saves to the SAME old path, but Windows redirects it into Google Drive automatically.")
-        _step(
-            "7- Test it: open the game, create/modify a save, then check the Google Drive folder and confirm files are updating.")
-        _step(
-            "8- On another PC: install Google Drive for desktop, let it sync the same game folder, then set that PC's Save Game Folder and Google Drive Sync Folder the same way and press Sync.")
-
-        ttk.Label(
-            tips_body,
-            text="Tip: Always use a separate folder per game inside Google Drive. Do not pick the root 'Google Drive' folder.",
-            wraplength=760,
-            justify="left"
-        ).pack(anchor="w", fill="x", pady=(8, 0))
-
-    # -----------------------------
-    # GOOGLE CLOUD SYNC LOGIC
-    # -----------------------------
-
-    def sync_backup_to_cloud(self):
-        save_path = self.google_save_path.get().strip()
-        drive_path = self.google_drive_path.get().strip()
-
-        if not save_path or not os.path.isdir(save_path):
-            messagebox.showerror("Invalid Save Path", "Please select a valid save directory.")
-            return
-
-        if not drive_path or not os.path.isdir(drive_path):
-            messagebox.showerror("Invalid Google Drive Path", "Please select a valid Google Drive sync directory.")
-            return
+    # ----------------------------------------------------- game index / search
+    def load_index(self, force=False):
+        self.db_lbl.config(text="Updating…" if force else "Loading…")
 
         def work():
-            backup_path = save_path + "_backup"
+            idx = None if force else GameIndex.load()
+            fresh = idx is not None and (datetime.datetime.now().timestamp() - idx.fetched
+                                         ) < MANIFEST_MAX_AGE_DAYS * 86400
+            if fresh:
+                return idx, None
+            old = idx or GameIndex.load()
 
-            # rename original save folder (once)
-            if not os.path.exists(backup_path):
-                os.rename(save_path, backup_path)
+            def prog(got, total):
+                pct = f" {got * 100 // total}%" if total else f" {human_size(got)}"
+                self.after(0, lambda: self.db_lbl.config(text="Downloading game list…" + pct))
 
-            # Create junction to Google Drive folder
-            cmd = f'mklink /J "{save_path}" "{drive_path}"'
-            result = os.system(cmd)
-            if result != 0:
-                raise RuntimeError("Failed to create junction. Run the app as Administrator.")
-
-            # Copy existing save data into Drive folder
-            for item in os.listdir(backup_path):
-                src = os.path.join(backup_path, item)
-                dst = os.path.join(drive_path, item)
-                if os.path.isdir(src):
-                    shutil.copytree(src, dst, dirs_exist_ok=True)
-                else:
-                    shutil.copy2(src, dst)
-
-            return True
-
-        def ok(_):
-            messagebox.showinfo("Success", "Cloud sync link created successfully!")
-
-        def err(e, tb):
-            messagebox.showerror("Error", f"Failed to sync:\n{e}")
-
-        self.run_async("Linking + syncing to cloud…", work, on_success=ok, on_error=err, show_loading=True)
-
-    # -----------------------------
-    # ABOUT TAB
-    # -----------------------------
-    def build_about_tab(self):
-        frame = ttk.Frame(self.tab_about, padding=16)
-        frame.pack(fill="both", expand=True)
-
-        ttk.Label(frame, text="PC Savegame Manager", font=("Segoe UI", 14, "bold")).pack(pady=(0, 4))
-        ttk.Label(
-            frame,
-            text="is a freeware Python app to detect, back up, and restore PC game save data.",
-            wraplength=520,
-            justify="center"
-        ).pack(pady=(0, 8))
-
-        ttk.Label(frame, text=f"Version {APP_VERSION} - {DATE_APP}").pack(pady=(0, 10))
-
-        # Author
-        row = ttk.Frame(frame)
-        row.pack()
-        ttk.Label(row, text="Author: ilukezippo (BoYaqoub)").pack(side="left")
-
-        # Email
-        email_row = ttk.Frame(frame)
-        email_row.pack(pady=(8, 0))
-        ttk.Label(email_row, text="For any feedback contact: ").pack(side="left")
-        email_lbl = tk.Label(
-            email_row,
-            text="ilukezippo@gmail.com",
-            fg="#1a73e8",
-            cursor="hand2",
-            font=("Segoe UI", 9, "underline")
-        )
-        email_lbl.pack(side="left")
-        email_lbl.bind("<Button-1>", lambda e: webbrowser.open("mailto:ilukezippo@gmail.com"))
-
-        # GitHub link
-        link_row = ttk.Frame(frame)
-        link_row.pack(pady=(8, 0))
-        tk.Label(link_row, text="Info and latest updates at ").pack(side="left")
-        gh_lbl = tk.Label(
-            link_row,
-            text=GITHUB_REPO_URL,
-            fg="#1a73e8",
-            cursor="hand2",
-            font=("Segoe UI", 9, "underline")
-        )
-        gh_lbl.pack(side="left")
-        gh_lbl.bind("<Button-1>", lambda e: webbrowser.open(GITHUB_REPO_URL))
-
-        # Buttons: GitHub / Release / Donate / Check for Update
-        btn_wrap = ttk.Frame(frame)
-        btn_wrap.pack(pady=(16, 8))
-
-        ttk.Button(
-            btn_wrap,
-            text="Open GitHub Page",
-            style="Big.TButton",
-            command=lambda: webbrowser.open(GITHUB_REPO_URL)
-        ).pack(fill="x", pady=3)
-
-        ttk.Button(
-            btn_wrap,
-            text="Open Releases Page",
-            style="Big.TButton",
-            command=lambda: webbrowser.open(GITHUB_RELEASES_PAGE)
-        ).pack(fill="x", pady=3)
-
-        ttk.Button(
-            btn_wrap,
-            text="Donate ❤️",
-            style="Big.TButton",
-            command=lambda: webbrowser.open(DONATE_PAGE)
-        ).pack(fill="x", pady=3)
-
-        ttk.Button(
-            frame,
-            text="Check for Update",
-            style="Big.TButton",
-            command=self.manual_check_for_update
-        ).pack(pady=(8, 0))
-
-    # -----------------------------
-    # Backup functions
-    # -----------------------------
-    def on_browse(self):
-        d = filedialog.askdirectory(initialdir=self.backup_dir.get())
-        if d:
-            self.backup_dir.set(d)
-            cache = load_cache()
-            cache["last_backup_dir"] = d
-            save_cache(cache)
-
-
-    def on_find_paths(self):
-        game = self.game_entry.get().strip()
-        if not game:
-            messagebox.showwarning("Missing input", "Please type a game name.")
-            return
-
-        self.paths_list.delete(0, "end")
-        self.backup_btn.config(state="disabled")
-        log_append(self.log, f"Finding save paths for: {game}")
-
-        def work():
-            found, hints = find_save_paths(game, self.log)
-            return (found, hints)
+            try:
+                return download_index(old, prog), None
+            except Exception as e:
+                if old is not None:
+                    return old, e      # keep using the copy we already have
+                raise
 
         def ok(res):
-            found, hints = res
-            self.found_paths = found
+            idx, warn = res
+            self.index = idx
+            self._update_db_label()
+            if warn:
+                self.log(f"Couldn't update the game list ({describe_net_error(warn)}). Using the saved copy.")
+            else:
+                self.log(f"Game list ready: {len(idx):,} games with known save locations.")
+            threading.Thread(target=path_context, daemon=True).start()   # warm up folder detection
 
-            if not found:
-                messagebox.showwarning(
-                    "No Save Files Found",
-                    "No save files were found for this game.\n"
-                    "Make sure the game is installed & has been run at least once."
-                )
-                return
+        def err(e):
+            self.index_error = describe_net_error(e)
+            self.db_lbl.config(text=f"Couldn't download the game list ({self.index_error}). "
+                                    "Using PCGamingWiki directly.")
+            self.status("Game list unavailable, using PCGamingWiki directly", "warn")
 
-            self.paths_list.delete(0, "end")
-            for p in found:
-                self.paths_list.insert("end", p)
-            self.backup_btn.config(state="normal")
+        self.run_async("Loading game list…", work, ok, err)
 
-        def err(e, tb):
-            log_append(self.log, f"Error: {e}")
+    def _update_db_label(self):
+        if not self.index:
+            return
+        age = datetime.datetime.now() - datetime.datetime.fromtimestamp(self.index.fetched or 0)
+        when = "today" if age.days < 1 else ("yesterday" if age.days == 1 else f"{age.days} days ago")
+        self.db_lbl.config(text=f"{len(self.index):,} games\nUpdated {when}")
 
-        self.run_async("Finding save paths…", work, on_success=ok, on_error=err, show_loading=True)
+    def fetch_suggestions(self, query, deliver):
+        if self.index is not None:
+            deliver(self.index.suggest(query))
+            return
 
+        def worker():
+            try:
+                res = pcgw_suggest(query)
+            except Exception as e:
+                res = []
+                msg = f"PCGamingWiki suggestions failed: {describe_net_error(e)}"
+                self.after(0, lambda: self.status(msg, "error"))
+            self.after(0, lambda: deliver(res))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    # --------------------------------------------------------- find + backup
+    def on_find(self):
+        self.ac.hide()
+        if self.busy and self.find_btn.instate(["disabled"]):
+            return
+        game = self.game_text()
+        if not game:
+            self.status("Type a game name first.", "warn")
+            self.game_entry.focus_set()
+            return
+        index = self.index
+        self.log(f"Looking for saves: {game}")
+
+        def work():
+            ctx = path_context()
+            hit = index.lookup(game) if index else None
+            checked = 0
+            if hit:
+                _disp, canon, entry = hit
+                found, checked = find_saves_in_manifest(entry, ctx)
+                if found:
+                    return {"name": canon, "found": found, "checked": checked, "source": "manifest"}
+            # Fallback: live PCGamingWiki lookup (results cached)
+            cache = self.settings.get("pcgw_cache", {})
+            key = game.lower()
+            title, hints = cache.get(key, {}).get("title"), cache.get(key, {}).get("hints")
+            if not hints:
+                try:
+                    title, hints = pcgw_save_hints(game)
+                except Exception as e:
+                    if hit:
+                        return {"name": hit[1], "found": [], "checked": checked, "source": "manifest",
+                                "net_error": describe_net_error(e)}
+                    raise RuntimeError(f"Couldn't reach PCGamingWiki: {describe_net_error(e)}")
+                if hints:
+                    cache[key] = {"title": title, "hints": hints}
+                    self.settings.set("pcgw_cache", cache)
+            found = collapse_nested([p for h in hints for p in _probe(expand_pcgw_hint(h))])
+            name = title or (hit[1] if hit else game)
+            return {"name": name, "found": found, "checked": checked + len(hints), "source": "pcgw"}
+
+        def ok(res):
+            found = res["found"]
+            self.found_game = res["name"]
+            if res["name"].lower() != game.lower():
+                self.set_game_text(res["name"])
+            src = "Ludusavi manifest" if res["source"] == "manifest" else "PCGamingWiki"
+            if found:
+                self.match_lbl.config(text=f"{res['name']}  ·  {len(found)} save location(s) on this PC  ·  "
+                                           f"source: {src}")
+                self.status(f"Found {len(found)} save location(s) for {res['name']}", "ok")
+                self.log(f"{res['name']}: {len(found)} location(s) found ({res['checked']} checked).")
+            else:
+                self.match_lbl.config(text=f"{res['name']}  ·  no saves found on this PC. If you know where they "
+                                           "are, use Add folder…")
+                self.status("No saves found. Is the game installed, and has it been played at least once?", "warn")
+                self.log(f"{res['name']}: nothing found in {res['checked']} known location(s).")
+                if res.get("net_error"):
+                    self.log(f"PCGamingWiki fallback failed: {res['net_error']}")
+            self._fill_paths(found)
+
+        self.run_async(f"Finding saves for {game}…", work, ok)
+
+    def _fill_paths(self, paths):
+        self.found_paths = list(paths)
+        t = self.paths_tree
+        t.delete(*t.get_children())
+        if paths:
+            self.empty_lbl.place_forget()
+        else:
+            self.empty_lbl.place(relx=0.5, rely=0.55, anchor="center")
+        rows = []
+        for i, p in enumerate(paths):
+            iid = t.insert("", "end", iid=str(i), values=(p, "Folder" if os.path.isdir(p) else "File", "…", "…"),
+                           tags=("odd",) if i % 2 else ())
+            rows.append((iid, p))
+        self._update_backup_btn()
+
+        def sizes():
+            out = [(iid, path_size(p)) for iid, p in rows]
+
+            def apply():
+                for iid, (sz, n) in out:
+                    if t.exists(iid) and t.set(iid, "path") == dict(rows)[iid]:
+                        t.set(iid, "files", f"{n:,}")
+                        t.set(iid, "size", human_size(sz))
+            self.after(0, apply)
+
+        threading.Thread(target=sizes, daemon=True).start()
+
+    def _update_backup_btn(self):
+        if not self.busy:
+            self.backup_btn.state(["!disabled"] if self.found_paths else ["disabled"])
+
+    def _open_selected_path(self):
+        sel = self.paths_tree.selection()
+        if sel:
+            open_in_explorer(self.paths_tree.set(sel[0], "path"))
+
+    def _add_folder(self):
+        d = filedialog.askdirectory(parent=self, title="Choose a save folder")
+        if d:
+            self._add_path(os.path.normpath(d))
+
+    def _add_file(self):
+        f = filedialog.askopenfilename(parent=self, title="Choose a save file")
+        if f:
+            self._add_path(os.path.normpath(f))
+
+    def _add_path(self, p):
+        if not self.found_game:
+            self.found_game = self.game_text() or os.path.basename(p)
+        self._fill_paths(collapse_nested(self.found_paths + [p]))
+
+    def _remove_paths(self):
+        sel = {self.paths_tree.set(i, "path") for i in self.paths_tree.selection()}
+        if sel:
+            self._fill_paths([p for p in self.found_paths if p not in sel])
+
+    def on_browse_backup_dir(self):
+        d = filedialog.askdirectory(parent=self, initialdir=self.backup_dir.get() or DEFAULT_BACKUP_DIR)
+        if d:
+            self.backup_dir.set(os.path.normpath(d))
+            self.settings.set("backup_dir", self.backup_dir.get())
+
+    def _open_backup_root(self):
+        d = self.backup_dir.get().strip() or DEFAULT_BACKUP_DIR
+        os.makedirs(d, exist_ok=True)
+        open_in_explorer(d)
 
     def on_backup(self):
         if not self.found_paths:
-            messagebox.showerror("Error", "No save paths found. Please run 'Find Save Paths' first.")
             return
-
-        game = self.game_entry.get().strip()
-        backup_root = self.backup_dir.get() or DEFAULT_BACKUP_DIR
-        os.makedirs(backup_root, exist_ok=True)
-
-        cache = load_cache()
-        cache["last_backup_dir"] = backup_root
-        save_cache(cache)
+        game = self.found_game or self.game_text() or "Game"
+        root = self.backup_dir.get().strip() or DEFAULT_BACKUP_DIR
+        self.settings.set("backup_dir", root)
+        paths = list(self.found_paths)
 
         def work():
-            return make_backup(game, self.found_paths, backup_root, self.log)
-
-        def ok(zip_path):
-            messagebox.showinfo("Backup Complete", f"Backup created:\n{zip_path}")
-
-        def err(e, tb):
-            messagebox.showerror("Backup Failed", f"{e}")
-
-        self.run_async("Creating backup…", work, on_success=ok, on_error=err, show_loading=True)
-
-    def open_selected_path(self, event=None):
-        sel = self.paths_list.curselection()
-        if not sel:
-            return
-        p = self.paths_list.get(sel[0])
-        try:
-            os.startfile(p if os.path.isdir(p) else os.path.dirname(p))
-        except:
-            pass
-
-    # -----------------------------
-    # Restore functions
-    # -----------------------------
-    
-    def browse_save_path(self):
-        d = filedialog.askdirectory()
-        if d:
-            self.google_save_path.set(d)
-
-    def browse_drive_path(self):
-        d = filedialog.askdirectory()
-        if d:
-            self.google_drive_path.set(d)
-
-    
-    def browse_zip(self):
-        f = filedialog.askopenfilename(filetypes=[("ZIP Files", "*.zip")])
-        if f:
-            self.restore_zip.set(f)
-
-
-    def restore_backup(self):
-        zipf = self.restore_zip.get().strip()
-        if not zipf or not os.path.isfile(zipf):
-            messagebox.showerror("Error", "Please select a valid backup ZIP.")
-            return
-
-        # Phase 1: analyze metadata + conflicts in background
-        def analyze():
-            with zipfile.ZipFile(zipf, "r") as z:
-                try:
-                    meta = json.loads(z.read("__pcsm_paths.json").decode("utf-8"))
-                except Exception:
-                    raise RuntimeError("Backup missing metadata.")
-
-                paths_meta = meta.get("paths", [])
-                if not paths_meta:
-                    raise RuntimeError("Metadata contains no save paths.")
-
-                index_map = {p["index"]: p for p in paths_meta}
-
-                conflict = False
-                file_count = 0
-
-                for zinfo in z.infolist():
-                    if zinfo.filename == "__pcsm_paths.json" or zinfo.filename.endswith("/"):
-                        continue
-                    parts = zinfo.filename.split("/", 1)
-                    if len(parts) != 2:
-                        continue
-                    idx_s, rel = parts
-                    try:
-                        idx = int(idx_s)
-                    except Exception:
-                        continue
-                    rec = index_map.get(idx)
-                    if not rec:
-                        continue
-                    base = rec["base"]
-                    typ = rec["type"]
-                    dest = os.path.join(base, rel) if typ == "dir" else base
-                    file_count += 1
-                    if os.path.exists(dest):
-                        conflict = True
-                return {"conflict": conflict, "file_count": file_count}
-
-        def after_analyze(info):
-            conflict = info["conflict"]
-
-            if conflict:
-                ok = messagebox.askokcancel(
-                    "Overwrite files?",
-                    "Some destination files already exist.\n\n"
-                    "Press Overwrite to replace ALL existing files,\n"
-                    "or Cancel to abort restore."
-                )
-                if not ok:
-                    return
-
-            # Phase 2: do actual restore in background
-            def do_restore():
-                with zipfile.ZipFile(zipf, "r") as z:
-                    meta = json.loads(z.read("__pcsm_paths.json").decode("utf-8"))
-                    paths_meta = meta.get("paths", [])
-                    index_map = {p["index"]: p for p in paths_meta}
-
-                    count = 0
-                    for zinfo in z.infolist():
-                        if zinfo.filename == "__pcsm_paths.json" or zinfo.filename.endswith("/"):
-                            continue
-                        parts = zinfo.filename.split("/", 1)
-                        if len(parts) != 2:
-                            continue
-                        idx_s, rel = parts
-                        try:
-                            idx = int(idx_s)
-                        except Exception:
-                            continue
-                        rec = index_map.get(idx)
-                        if not rec:
-                            continue
-                        base = rec["base"]
-                        typ = rec["type"]
-                        dest = os.path.join(base, rel) if typ == "dir" else base
-                        os.makedirs(os.path.dirname(dest), exist_ok=True)
-                        with z.open(zinfo) as src, open(dest, "wb") as dst:
-                            shutil.copyfileobj(src, dst)
-                        count += 1
-                    return count
-
-            def after_restore(count):
-                messagebox.showinfo("Restore Complete", f"Files restored: {count}")
-
-            def err_restore(e, tb):
-                messagebox.showerror("Error", f"Restore failed:\n{e}")
-
-            self.run_async("Restoring files…", do_restore, on_success=after_restore, on_error=err_restore, show_loading=True)
-
-        def err_analyze(e, tb):
-            messagebox.showerror("Error", f"Restore failed:\n{e}")
-
-        self.run_async("Preparing restore…", analyze, on_success=after_analyze, on_error=err_analyze, show_loading=True)
-
-    # -----------------------------
-    # Autocomplete
-    # -----------------------------
-
-    def on_game_typed(self, event):
-        if self.suppress_suggestions:
-            return
-        if event.keysym in ("Up", "Down", "Return", "Escape"):
-            return
-
-        # Only suggest on Backup tab
-        try:
-            if self.notebook.index("current") != 0:
-                return
-        except Exception:
-            return
-
-        text_in = self.game_entry.get().strip()
-
-        if self.suggest_after_id:
-            try:
-                self.after_cancel(self.suggest_after_id)
-            except Exception:
-                pass
-            self.suggest_after_id = None
-
-        if len(text_in) < 2:
-            self.destroy_suggestion_box()
-            return
-
-        self.suggest_seq += 1
-        seq = self.suggest_seq
-        self.last_suggest_query = text_in
-
-        self.suggest_after_id = self.after(300, lambda: self.run_suggestion_search(text_in, seq))
-
-    def run_suggestion_search(self, text, seq):
-        def worker(q, seq):
-            results = []
-            try:
-                params = {
-                    "action": "query",
-                    "list": "search",
-                    "srsearch": q,
-                    "srlimit": 20,
-                    "format": "json",
-                }
-                url = PCGW_API + "?" + urllib.parse.urlencode(params)
-                with urllib.request.urlopen(url, timeout=10) as r:
-                    data = json.loads(r.read().decode("utf-8"))
-                results = [i["title"] for i in data.get("query", {}).get("search", [])]
-            except:
-                pass
-            self.after(0, lambda: self.show_suggestions(results, q, seq))
-
-        threading.Thread(target=worker, args=(text, seq,), daemon=True).start()
-
-    def show_suggestions(self, results, query, seq):
-        # Ignore stale results or when user left the Backup tab
-        try:
-            if seq != self.suggest_seq:
-                return
-            if self.notebook.index("current") != 0:
-                return
-        except Exception:
-            return
-
-        # If the user already typed something different, ignore
-        current = self.game_entry.get().strip()
-        if not current or not current.lower().startswith(query.lower()):
-            return
-
-        if self.suggestion_box:
-            self.suggestion_box.destroy()
-
-        if not results:
-            return
-
-        lb = tk.Listbox(self, height=min(10, len(results)))
-        for r in results:
-            lb.insert("end", r)
-
-        x = self.game_entry.winfo_rootx() - self.winfo_rootx()
-        y = (self.game_entry.winfo_rooty() - self.winfo_rooty()
-             + self.game_entry.winfo_height())
-        lb.place(x=x, y=y, width=self.game_entry.winfo_width())
-
-        lb.bind("<Up>", self.on_suggest_up)
-        lb.bind("<Down>", self.on_suggest_down)
-        lb.bind("<Return>", self.on_suggest_enter)
-        lb.bind("<ButtonRelease-1>", self.on_suggest_click)
-        lb.bind("<Escape>", lambda e: self.destroy_suggestion_box())
-
-        self.suggestion_box = lb
-
-    def destroy_suggestion_box(self):
-        if self.suggestion_box:
-            self.suggestion_box.destroy()
-            self.suggestion_box = None
-
-    def on_entry_down(self, e):
-        if self.suggestion_box:
-            self.suggestion_box.focus_set()
-            self.suggestion_box.selection_set(0)
-        return "break"
-
-    def on_entry_return(self, e):
-        if self.suggestion_box:
-            self.select_suggestion()
-            return "break"
-
-    def on_suggest_up(self, e):
-        lb = self.suggestion_box
-        if not lb:
-            return "break"
-        sel = lb.curselection()
-        if not sel:
-            lb.selection_set(0)
-        else:
-            i = sel[0]
-            if i > 0:
-                lb.selection_clear(i)
-                lb.selection_set(i - 1)
-        return "break"
-
-    def on_suggest_down(self, e):
-        lb = self.suggestion_box
-        if not lb:
-            return "break"
-        sel = lb.curselection()
-        if not sel:
-            lb.selection_set(0)
-        else:
-            i = sel[0]
-            if i < lb.size() - 1:
-                lb.selection_clear(i)
-                lb.selection_set(i + 1)
-        return "break"
-
-    def on_suggest_enter(self, e):
-        self.select_suggestion()
-        return "break"
-
-    def on_suggest_click(self, e):
-        self.select_suggestion()
-
-    def select_suggestion(self):
-        if not self.suggestion_box:
-            return
-        sel = self.suggestion_box.curselection()
-        if not sel:
-            return
-        val = self.suggestion_box.get(sel[0])
-        # ✅ stop dropdown from reopening when we set text programmatically
-        self.suppress_suggestions = True
-        try:
-            self.game_entry.delete(0, "end")
-            self.game_entry.insert("end", val)
-            self.destroy_suggestion_box()
-            self.game_entry.focus_set()
-        finally:
-            # re-enable after the click event finishes
-            self.after(50, lambda: setattr(self, "suppress_suggestions", False))
-
-
-
-    def on_game_entry_focus_out(self, event=None):
-        # Clicking the suggestion list temporarily moves focus away; delay then decide
-        def _maybe_close():
-            try:
-                f = self.focus_get()
-                if self.suggestion_box and f is self.suggestion_box:
-                    return
-            except Exception:
-                pass
-            self.destroy_suggestion_box()
-
-        self.after(150, _maybe_close)
-
-    # -----------------------------
-    # Update check helpers
-    # -----------------------------
-    def _parse_ver_tuple(self, v: str):
-        nums = re.findall(r"\d+", v)
-        return tuple(int(n) for n in nums[:4]) or (0,)
-
-
-    def manual_check_for_update(self):
-        """Manual check from About tab."""
-
-        def work():
-            req = urllib.request.Request(
-                GITHUB_API_LATEST,
-                headers={"User-Agent": "PC-Savegame-Manager"}
-            )
-            with urllib.request.urlopen(req, timeout=10) as r:
-                data = json.loads(r.read().decode("utf-8", "replace"))
-            tag = str(data.get("tag_name") or data.get("name") or "").strip()
-            cur = APP_VERSION
-            newer = bool(tag and self._parse_ver_tuple(tag) > self._parse_ver_tuple(cur))
-            return (tag, cur, newer)
+            os.makedirs(root, exist_ok=True)
+            return make_backup(game, paths, root, self.log)
 
         def ok(res):
-            tag, cur, newer = res
-            if newer:
-                if messagebox.askyesno(
-                    "New Version Available",
-                    f"A newer version {tag} is available.\n\nOpen the releases page now?"
-                ):
+            zip_path, count = res
+            self.status(f"Backed up {count} file(s) for {game}", "ok")
+            if messagebox.askyesno(APP_NAME, f"Backup created ({count:,} files):\n\n{zip_path}\n\n"
+                                             "Show it in Explorer?", parent=self):
+                open_in_explorer(zip_path)
+
+        self.run_async(f"Backing up {game}…", work, ok)
+
+    # ------------------------------------------------------------- scan PC
+    def on_scan(self):
+        if self.index is None:
+            messagebox.showinfo(APP_NAME, "The game list isn't ready yet. Try again in a moment.", parent=self)
+            return
+        index = self.index
+        total = len(index.games)
+
+        def work():
+            ctx = path_context(refresh=True)
+            hits = []
+            for i, (name, entry) in enumerate(index.games.items()):
+                found, _ = find_saves_in_manifest(entry, ctx, include_config=False)
+                if found:
+                    hits.append((name, found))
+                if i % 400 == 0:
+                    pct, n = i * 100 // total, len(hits)
+                    self.after(0, lambda pct=pct, n=n: self.status(
+                        f"Scanning your PC… {pct}%  ·  {n} game(s) with saves so far"))
+            return hits
+
+        def ok(hits):
+            self.log(f"Scan finished: saves found for {len(hits)} game(s).")
+            self.status(f"Scan finished: {len(hits)} game(s) with saves on this PC", "ok")
+            ScanDialog(self, hits)
+
+        self.log("Scanning this PC for saves of every known game…")
+        self.run_async("Scanning your PC…", work, ok)
+
+    # ---------------------------------------------------------- restore page
+    def _build_restore_page(self):
+        page = self._page("restore", "Restore a backup",
+                          "Put saves back where they came from. Files about to be replaced are backed up first.")
+        outer, c = card(page, padding=(16, 14))
+        outer.pack(fill="both", expand=True)
+        top = ttk.Frame(c, style="Card.TFrame")
+        top.pack(fill="x")
+        ttk.Label(top, text="Backups in your backup folder", style="CardTitle.TLabel").pack(side="left")
+        ttk.Button(top, text="Browse ZIP…", command=self.browse_zip).pack(side="right")
+        ttk.Button(top, text="Refresh", command=self.refresh_backups).pack(side="right", padx=6)
+
+        self.restore_filter = tk.StringVar()
+        fe = ttk.Entry(c, textvariable=self.restore_filter)
+        fe.pack(fill="x", pady=(10, 0))
+        self._placeholder(fe, "Filter by game…")
+        self.restore_filter_entry = fe
+        self.restore_filter.trace_add("write", lambda *a: self._fill_backups())
+
+        wrap, self.backups_tree = make_tree(c, [
+            ("game", "Game", 300, True, "w"), ("date", "Created", 160, False, "w"),
+            ("files", "Files", 70, False, "e"), ("size", "Size", 90, False, "e"),
+        ], height=9, selectmode="browse")
+        wrap.pack(fill="both", expand=True, pady=10)
+        self.backups_tree.bind("<<TreeviewSelect>>", lambda e: self._on_backup_selected())
+        self.backups_tree.bind("<Double-1>", lambda e: self.restore_selected())
+
+        self.restore_info = ttk.Label(c, text="", style="CardMuted.TLabel", justify="left", wraplength=760)
+        self.restore_info.pack(anchor="w", fill="x")
+
+        bar = ttk.Frame(c, style="Card.TFrame")
+        bar.pack(fill="x", pady=(10, 0))
+        ttk.Button(bar, text="Show in Explorer", command=self._show_backup).pack(side="left")
+        self.restore_btn = ttk.Button(bar, text="Restore", style="Accent.TButton", command=self.restore_selected)
+        self.restore_btn.pack(side="right", ipadx=10)
+        self.busy_widgets.append(self.restore_btn)
+        self.backups = []
+        self.extra_zip = None
+
+    def refresh_backups(self):
+        root = self.backup_dir.get().strip() or DEFAULT_BACKUP_DIR
+
+        def ok(items):
+            self.backups = items
+            self._fill_backups()
+
+        self.run_async("Reading backups…", lambda: list_backups(root), ok)
+
+    def _fill_backups(self):
+        t = self.backups_tree
+        t.delete(*t.get_children())
+        flt = self.entry_value(self.restore_filter_entry).lower()
+        items = list(self.backups)
+        if self.extra_zip and all(b["path"] != self.extra_zip["path"] for b in items):
+            items.insert(0, self.extra_zip)
+        n = 0
+        for b in items:
+            if flt and flt not in b["game"].lower():
+                continue
+            t.insert("", "end", iid=b["path"], tags=("odd",) if n % 2 else (), values=(
+                b["game"], datetime.datetime.fromtimestamp(b["mtime"]).strftime("%Y-%m-%d  %H:%M"),
+                "" if b["files"] is None else f"{b['files']:,}", human_size(b["size"])))
+            n += 1
+        self.restore_info.config(text="Select a backup to see where its files go." if n else
+                                 "No backups here yet. Make one on the Backup page, or use Browse ZIP… "
+                                 "to pick one from somewhere else.")
+
+    def _sel_backup(self):
+        sel = self.backups_tree.selection()
+        return sel[0] if sel else None
+
+    def _show_backup(self):
+        p = self._sel_backup()
+        if p:
+            open_in_explorer(p)
+
+    def _on_backup_selected(self):
+        p = self._sel_backup()
+        if not p:
+            return
+        try:
+            bases = [r["base"] for r in read_backup_meta(p).get("paths", [])]
+            txt = "Restores to:\n" + "\n".join("  •  " + b for b in bases[:6])
+            if len(bases) > 6:
+                txt += f"\n  … and {len(bases) - 6} more"
+            self.restore_info.config(text=txt)
+        except Exception as e:
+            self.restore_info.config(text=str(e))
+
+    def browse_zip(self):
+        f = filedialog.askopenfilename(parent=self, filetypes=[("Backup ZIP", "*.zip")],
+                                       initialdir=self.backup_dir.get())
+        if not f:
+            return
+        try:
+            meta = read_backup_meta(f)
+        except Exception as e:
+            messagebox.showerror(APP_NAME, str(e), parent=self)
+            return
+        st = os.stat(f)
+        self.extra_zip = {"path": os.path.normpath(f), "game": meta.get("game", "?"), "size": st.st_size,
+                          "mtime": st.st_mtime, "files": meta.get("files")}
+        self._fill_backups()
+        if self.backups_tree.exists(self.extra_zip["path"]):
+            self.backups_tree.selection_set(self.extra_zip["path"])
+            self.backups_tree.see(self.extra_zip["path"])
+
+    def restore_selected(self):
+        zp = self._sel_backup()
+        if not zp:
+            self.status("Select a backup first.", "warn")
+            return
+
+        def ok(plan):
+            meta, items, existing = plan
+            game = meta.get("game", "this game")
+            if not items:
+                messagebox.showinfo(APP_NAME, "There's nothing to restore in this backup.", parent=self)
+                return
+            msg = f"Restore {len(items):,} file(s) for {game}?"
+            if existing:
+                msg += (f"\n\n{len(existing):,} file(s) already exist and will be replaced. "
+                        "Your current saves are backed up first, so you can go back.")
+            if not messagebox.askokcancel(APP_NAME, msg, parent=self, icon="warning" if existing else "question"):
+                return
+            root = self.backup_dir.get().strip() or DEFAULT_BACKUP_DIR
+
+            def work():
+                safety = None
+                if existing:
+                    bases = [r["base"] for r in meta.get("paths", []) if os.path.exists(r["base"])]
+                    if bases:
+                        safety, _ = make_backup(game, bases, root, self.log, tag="before-restore")
+                return do_restore(zp, items), safety
+
+            def done(res):
+                count, safety = res
+                self.log(f"Restored {count} file(s) for {game}.")
+                self.status(f"Restored {count} file(s) for {game}", "ok")
+                extra = f"\n\nYour previous saves were kept in:\n{safety}" if safety else ""
+                messagebox.showinfo(APP_NAME, f"Restored {count:,} file(s).{extra}", parent=self)
+                self.refresh_backups()
+
+            self.run_async(f"Restoring {game}…", work, done)
+
+        self.run_async("Checking backup…", lambda: plan_restore(zp), ok)
+
+    # ------------------------------------------------------------ cloud page
+    def _build_cloud_page(self):
+        page = self._page("cloud", "Cloud Sync",
+                          "Keep a game's saves in a Google Drive, OneDrive or Dropbox folder, so all your PCs share them.")
+        outer, c = card(page, padding=(16, 14))
+        outer.pack(fill="x")
+        self.cloud_save = tk.StringVar(value=self.settings.get("cloud_save", ""))
+        self.cloud_drive = tk.StringVar(value=self.settings.get("cloud_drive", ""))
+        grid = ttk.Frame(c, style="Card.TFrame")
+        grid.pack(fill="x")
+        grid.columnconfigure(1, weight=1)
+        for r, (label, var, cmd) in enumerate((
+                ("Game's save folder", self.cloud_save, self._browse_cloud_save),
+                ("Cloud folder for this game", self.cloud_drive, self._browse_cloud_drive))):
+            ttk.Label(grid, text=label, style="Card.TLabel").grid(row=r, column=0, sticky="w", padx=(0, 12), pady=5)
+            e = ttk.Entry(grid, textvariable=var)
+            e.grid(row=r, column=1, sticky="ew", pady=5)
+            e.bind("<FocusOut>", lambda ev: self._cloud_check(), add="+")
+            ttk.Button(grid, text="Browse…", command=cmd).grid(row=r, column=2, padx=(8, 0), pady=5)
+        ttk.Button(grid, text="Use found saves", command=self._cloud_use_found).grid(row=0, column=3, padx=(6, 0))
+
+        bar = ttk.Frame(c, style="Card.TFrame")
+        bar.pack(fill="x", pady=(10, 0))
+        self.cloud_state = ttk.Label(bar, text="", style="CardMuted.TLabel")
+        self.cloud_state.pack(side="left")
+        self.unlink_btn = ttk.Button(bar, text="Undo link", command=self.on_unlink)
+        self.unlink_btn.pack(side="right", padx=(8, 0))
+        self.link_btn = ttk.Button(bar, text="Link to cloud", style="Accent.TButton", command=self.on_link)
+        self.link_btn.pack(side="right", ipadx=10)
+        self.busy_widgets += [self.link_btn, self.unlink_btn]
+
+        outer2, c2 = card(page, "How it works", padding=(16, 14))
+        outer2.pack(fill="both", expand=True, pady=(14, 0))
+        steps = [
+            ("1", "Install your cloud drive's desktop app and sign in, for example ",
+             ("Google Drive for desktop", "https://www.google.com/drive/download/")),
+            ("2", "Make a new, empty folder in it for this one game, for example My Drive\\PC Saves\\Elden Ring. "
+                  "Never use the top of the drive.", None),
+            ("3", "Choose the game's save folder (Use found saves fills it in after Find saves) and the new "
+                  "cloud folder. Close the game, then click Link to cloud.", None),
+            ("4", "Your saves are copied into the cloud folder (newer files win, nothing is deleted), the original "
+                  "folder is kept as <folder>_backup, and the old path becomes a link into the cloud folder. "
+                  "The game keeps saving to the same place.", None),
+            ("5", "On your other PC, do the same with the same cloud folder. Newer saves already in the cloud are "
+                  "never overwritten by older local ones.", None),
+            ("↺", "Undo link removes the link, puts your folder back, and copies in anything newer from the cloud.",
+             None),
+        ]
+        for num, text, link in steps:
+            row = tk.Frame(c2, bg=C["card"])
+            row.pack(fill="x", pady=4)
+            tk.Label(row, text=num, bg=C["accent_lo"], fg="white", font=self.F(9, "bold"), width=3).pack(
+                side="left", anchor="n", padx=(0, 12), pady=2)
+            body = tk.Frame(row, bg=C["card"])
+            body.pack(side="left", fill="x", expand=True)
+            if link:
+                tk.Label(body, text=text, bg=C["card"], fg=C["text"], font=self.F(10)).pack(side="left")
+                link_label(body, link[0], link[1], C["card"], self.F(10, "underline")).pack(side="left")
+            else:
+                lbl = tk.Label(body, text=text, bg=C["card"], fg=C["text"], font=self.F(10), justify="left",
+                               anchor="w")
+                lbl.pack(anchor="w", fill="x")
+                lbl.bind("<Configure>", lambda e, l=lbl: l.config(wraplength=max(200, e.width - 4)))
+
+    def _browse_cloud_save(self):
+        d = filedialog.askdirectory(parent=self, title="Choose the game's save folder")
+        if d:
+            self.cloud_save.set(os.path.normpath(d))
+            self._cloud_check()
+
+    def _browse_cloud_drive(self):
+        d = filedialog.askdirectory(parent=self, title="Choose the cloud folder for this game")
+        if d:
+            self.cloud_drive.set(os.path.normpath(d))
+            self._cloud_check()
+
+    def _cloud_use_found(self):
+        dirs = [p for p in self.found_paths if os.path.isdir(p)]
+        files = [os.path.dirname(p) for p in self.found_paths if os.path.isfile(p)]
+        pick = (dirs or files or [None])[0]
+        if pick:
+            self.cloud_save.set(pick)
+            self._cloud_check()
+        else:
+            self.status("Use Find saves on the Backup page first.", "warn")
+
+    def _cloud_check(self):
+        p = self.cloud_save.get().strip()
+        if not p:
+            self.cloud_state.config(text="Choose both folders to get started.")
+        elif is_junction(p):
+            self.cloud_state.config(text=f"Linked  →  {junction_target(p) or 'cloud folder'}")
+        elif os.path.isdir(p):
+            self.cloud_state.config(text="Not linked yet.")
+        else:
+            self.cloud_state.config(text="That save folder doesn't exist.")
+
+    def on_link(self):
+        save, drive = self.cloud_save.get().strip(), self.cloud_drive.get().strip()
+        if not save or not os.path.isdir(save):
+            messagebox.showerror(APP_NAME, "Choose the game's save folder (it must exist).", parent=self)
+            return
+        if not drive or not os.path.isdir(drive):
+            messagebox.showerror(APP_NAME, "Choose the cloud folder for this game (it must exist).", parent=self)
+            return
+        depth = len([x for x in os.path.normpath(drive).split(os.sep) if x])
+        if depth < 3 and not messagebox.askyesno(
+                APP_NAME, "That cloud folder looks like the top of a drive. Use a separate folder for each game."
+                          "\n\nContinue anyway?", parent=self, icon="warning"):
+            return
+        if not messagebox.askokcancel(APP_NAME, f"Close the game first.\n\nSaves in:\n{save}\n\nwill live in:\n{drive}",
+                                      parent=self):
+            return
+        self.settings.set("cloud_save", save)
+        self.settings.set("cloud_drive", drive)
+
+        def ok(res):
+            self._cloud_check()
+            if res == "already":
+                messagebox.showinfo(APP_NAME, "This save folder is already linked to that cloud folder.", parent=self)
+            else:
+                self.status("Linked to the cloud folder", "ok")
+                messagebox.showinfo(APP_NAME, "Done. The game now saves into your cloud folder.", parent=self)
+
+        self.run_async("Linking to the cloud folder…", lambda: link_to_cloud(save, drive, self.log), ok)
+
+    def on_unlink(self):
+        save = self.cloud_save.get().strip()
+        if not save or not is_junction(save):
+            messagebox.showinfo(APP_NAME, "This save folder isn't linked to a cloud folder.", parent=self)
+            return
+        if not messagebox.askokcancel(APP_NAME, "Remove the link and put the save folder back?\n\n"
+                                                "Your cloud files are not deleted.", parent=self):
+            return
+
+        def ok(_):
+            self._cloud_check()
+            self.status("Link removed and save folder restored", "ok")
+
+        self.run_async("Removing the link…", lambda: unlink_from_cloud(save, self.log), ok)
+
+    # ------------------------------------------------------------ about page
+    def _build_about_page(self):
+        page = self._page("about", "About", f"Version {APP_VERSION.lstrip('v')}  ·  {DATE_APP}")
+        outer, c = card(page, padding=22)
+        outer.pack(fill="x")
+        top = tk.Frame(c, bg=C["card"])
+        top.pack(fill="x")
+        try:
+            img = tk.PhotoImage(file=resource_path("logo.png"))
+            self._about_logo = img.subsample(max(1, img.height() // 84))
+            tk.Label(top, image=self._about_logo, bg=C["card"]).pack(side="left", padx=(0, 18))
+        except Exception:
+            pass
+        t = tk.Frame(top, bg=C["card"])
+        t.pack(side="left", fill="x", expand=True)
+        tk.Label(t, text=APP_NAME, bg=C["card"], fg=C["text"], font=self.F(16, "bold")).pack(anchor="w")
+        tk.Label(t, text="A free app to find, back up, restore and cloud-sync PC game saves.",
+                 bg=C["card"], fg=C["muted"], font=self.F(10)).pack(anchor="w", pady=(2, 8))
+        r = tk.Frame(t, bg=C["card"])
+        r.pack(anchor="w")
+        tk.Label(r, text="By ilukezippo (BoYaqoub)  ·  Feedback: ", bg=C["card"], fg=C["text"],
+                 font=self.F(10)).pack(side="left")
+        link_label(r, "GitHub Issues", GITHUB_ISSUES_PAGE, C["card"], self.F(10)).pack(side="left")
+
+        btns = ttk.Frame(c, style="Card.TFrame")
+        btns.pack(fill="x", pady=(18, 0))
+        ttk.Button(btns, text="Check for updates", style="Accent.TButton",
+                   command=self.manual_check_for_update).pack(side="left")
+        ttk.Button(btns, text="GitHub page", command=lambda: webbrowser.open(GITHUB_REPO_URL)).pack(side="left", padx=8)
+        ttk.Button(btns, text="Releases", command=lambda: webbrowser.open(GITHUB_RELEASES_PAGE)).pack(side="left")
+        ttk.Button(btns, text="Donate ❤", command=lambda: webbrowser.open(DONATE_PAGE)).pack(side="left", padx=8)
+
+        outer2, c2 = card(page, "Where save locations come from", padding=22)
+        outer2.pack(fill="x", pady=(14, 0))
+        for text, url in (
+                ("PCGamingWiki, the community wiki that documents where PC games keep their saves.",
+                 "https://www.pcgamingwiki.com"),
+                ("The Ludusavi manifest by mtkennerly, which packs PCGamingWiki's save locations into one file. "
+                 "The app downloads it once and refreshes it weekly.", "https://github.com/mtkennerly/ludusavi-manifest")):
+            row = tk.Frame(c2, bg=C["card"])
+            row.pack(fill="x", pady=(10, 0))
+            tk.Label(row, text=text, bg=C["card"], fg=C["text"], font=self.F(10), justify="left",
+                     wraplength=720).pack(anchor="w")
+            link_label(row, url, url, C["card"], self.F(9)).pack(anchor="w")
+        tk.Label(c2, text=f"Settings and the game list are kept in {DATA_DIR}", bg=C["card"], fg=C["faint"],
+                 font=self.F(9)).pack(anchor="w", pady=(16, 0))
+
+    # --------------------------------------------------------- update check
+    @staticmethod
+    def _ver(v):
+        return tuple(int(n) for n in re.findall(r"\d+", v)[:4]) or (0,)
+
+    def _latest_tag(self):
+        data = http_get_json(GITHUB_API_LATEST, timeout=10)
+        return str(data.get("tag_name") or data.get("name") or "").strip()
+
+    def manual_check_for_update(self):
+        def ok(tag):
+            if tag and self._ver(tag) > self._ver(APP_VERSION):
+                if messagebox.askyesno(APP_NAME, f"Version {tag} is available.\n\nOpen the download page?",
+                                       parent=self):
                     webbrowser.open(GITHUB_RELEASES_PAGE)
             else:
-                messagebox.showinfo("You're up to date", f"Current version {cur} is the latest.")
+                messagebox.showinfo(APP_NAME, f"You have the latest version ({APP_VERSION}).", parent=self)
 
-        def err(e, tb):
-            messagebox.showerror("Update check failed", str(e))
-
-        self.run_async("Checking for updates…", work, on_success=ok, on_error=err, show_loading=True)
+        self.run_async("Checking for updates…", self._latest_tag, ok,
+                       lambda e: messagebox.showerror(APP_NAME, f"Update check failed: {describe_net_error(e)}",
+                                                      parent=self))
 
     def check_latest_app_version_async(self):
-        """Automatic check on startup; silent on errors."""
         def worker():
             try:
-                req = urllib.request.Request(
-                    GITHUB_API_LATEST,
-                    headers={"User-Agent": "PC-Savegame-Manager"}
-                )
-                with urllib.request.urlopen(req, timeout=10) as r:
-                    data = json.loads(r.read().decode("utf-8", "replace"))
-                tag = str(data.get("tag_name") or data.get("name") or "").strip()
-                if tag and self._parse_ver_tuple(tag) > self._parse_ver_tuple(APP_VERSION):
-                    def _ask():
-                        if messagebox.askyesno(
-                            "New Version Available",
-                            f"A newer version {tag} is available.\n\nOpen the releases page now?"
-                        ):
-                            webbrowser.open(GITHUB_RELEASES_PAGE)
-                    self.after(0, _ask)
+                tag = self._latest_tag()
             except Exception:
-                # Ignore any error on auto-check
-                pass
+                return
+            if tag and self._ver(tag) > self._ver(APP_VERSION):
+                def ask():
+                    if messagebox.askyesno(APP_NAME, f"Version {tag} is available.\n\nOpen the download page?",
+                                           parent=self):
+                        webbrowser.open(GITHUB_RELEASES_PAGE)
+                self.after(0, ask)
 
         threading.Thread(target=worker, daemon=True).start()
 
 
-# -----------------------------
-# Run app
-# -----------------------------
+class ScanDialog(tk.Toplevel):
+    """Games with saves on this PC; back up several at once."""
+
+    def __init__(self, app, hits):
+        super().__init__(app)
+        self.app = app
+        self.hits = sorted(hits, key=lambda h: h[0].lower())
+        self.by_name = dict(self.hits)
+        self.title("Games found on this PC")
+        self.configure(bg=C["bg"])
+        self.transient(app)
+        self.geometry(f"{px(780)}x{px(580)}+{app.winfo_rootx() + px(120)}+{app.winfo_rooty() + px(50)}")
+        self.minsize(px(600), px(420))
+
+        body = tk.Frame(self, bg=C["bg"])
+        body.pack(fill="both", expand=True, padx=22, pady=18)
+        ttk.Label(body, text=f"{len(self.hits)} games with saves on this PC", font=app.F(15, "bold")).pack(anchor="w")
+        ttk.Label(body, text="Select games to back up together (Ctrl+A selects all). "
+                             "Double-click a game to open it on the Backup page.", style="Sub.TLabel",
+                  wraplength=px(700)).pack(anchor="w", pady=(2, 10))
+        self.filter = tk.StringVar()
+        self.fe = ttk.Entry(body, textvariable=self.filter)
+        self.fe.pack(fill="x")
+        app._placeholder(self.fe, "Filter…")
+        self.filter.trace_add("write", lambda *a: self.fill())
+
+        bar = ttk.Frame(body)
+        bar.pack(side="bottom", fill="x")
+        wrap, self.tree = make_tree(body, [("game", "Game", 440, True, "w"), ("where", "Locations", 90, False, "e"),
+                                           ("size", "Size", 100, False, "e")], height=12)
+        wrap.pack(fill="both", expand=True, pady=10)
+        self.tree.bind("<Double-1>", lambda e: self.open_one())
+        self.tree.bind("<Control-a>", lambda e: (self.tree.selection_set(self.tree.get_children()), "break")[1])
+        ttk.Button(bar, text="Close", command=self.destroy).pack(side="right")
+        self.go = ttk.Button(bar, text="Back up selected", style="Accent.TButton", command=self.backup_selected)
+        self.go.pack(side="right", padx=8, ipadx=8)
+        self.info = ttk.Label(bar, text="", style="Muted.TLabel")
+        self.info.pack(side="left")
+        app.busy_widgets.append(self.go)
+        self.bind("<Destroy>", lambda e: e.widget is self and self.go in app.busy_widgets
+                  and app.busy_widgets.remove(self.go))
+
+        self.sizes = {}
+        self.fill()
+        dark_title_bar(self)
+        threading.Thread(target=self._calc_sizes, daemon=True).start()
+
+    def _calc_sizes(self):
+        for name, paths in self.hits:
+            total = sum(path_size(p)[0] for p in paths)
+            self.sizes[name] = total
+            try:
+                self.after(0, lambda n=name, t=total: self.tree.exists(n) and self.tree.set(n, "size", human_size(t)))
+            except Exception:
+                return
+
+    def fill(self):
+        flt = self.app.entry_value(self.fe).lower()
+        self.tree.delete(*self.tree.get_children())
+        n = 0
+        for name, paths in self.hits:
+            if flt and flt not in name.lower():
+                continue
+            sz = self.sizes.get(name)
+            self.tree.insert("", "end", iid=name, tags=("odd",) if n % 2 else (),
+                             values=(name, len(paths), human_size(sz) if sz is not None else "…"))
+            n += 1
+
+    def open_one(self):
+        sel = self.tree.selection()
+        if not sel:
+            return
+        name = sel[0]
+        paths = self.by_name[name]
+        self.app.set_game_text(name)
+        self.app.found_game = name
+        self.app._fill_paths(paths)
+        self.app.match_lbl.config(text=f"{name}  ·  {len(paths)} save location(s) on this PC")
+        self.app.show_page("backup")
+        self.destroy()
+
+    def backup_selected(self):
+        sel = list(self.tree.selection())
+        if not sel:
+            self.info.config(text="Select one or more games first.")
+            return
+        root = self.app.backup_dir.get().strip() or DEFAULT_BACKUP_DIR
+        app = self.app
+
+        def work():
+            os.makedirs(root, exist_ok=True)
+            made = []
+            for i, name in enumerate(sel, 1):
+                app.after(0, lambda i=i, name=name: app.status(f"Backing up {i}/{len(sel)}: {name}"))
+                made.append(make_backup(name, self.by_name[name], root, app.log)[0])
+            return made
+
+        def ok(made):
+            app.status(f"Backed up {len(made)} game(s)", "ok")
+            if messagebox.askyesno(APP_NAME, f"Backed up {len(made)} game(s) to:\n{root}\n\nOpen the folder?",
+                                   parent=self if self.winfo_exists() else app):
+                open_in_explorer(root)
+
+        app.run_async(f"Backing up {len(sel)} game(s)…", work, ok)
+
+
 if __name__ == "__main__":
     App().mainloop()

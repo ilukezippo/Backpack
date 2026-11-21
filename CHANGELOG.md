@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.3 — 2026-11-21
+
+- **Fixed:** game suggestions stopped appearing. The app's requests to PCGamingWiki used Python's default identity, which commonly gets blocked, and the error was hidden. Suggestions now come from a game list stored on your PC: instant, and they work offline
+- Save locations for 22,000+ games from the Ludusavi manifest (PCGamingWiki's save data in one file), with PCGamingWiki itself as a fallback
+- Finds saves inside game install folders (Steam, Epic, GOG and Xbox libraries), in Steam `userdata`, and in Documents moved to OneDrive
+- **Scan my PC**: lists every game with saves on your PC and backs up the ones you pick in one go
+- Suggestions understand abbreviations like `gta 5` and `rdr2`
+- New modern dark design with a sidebar, sharp on high-DPI screens, with a dark title bar on Windows 11
+- **Restore** lists your backups, shows where each one restores to, and backs up your current saves before overwriting anything
+- **Add folder / Add file** for saves the app didn't find, and **Remove** to leave one out
+- **Cloud Sync** works with Google Drive, OneDrive or Dropbox, no longer needs administrator rights, never overwrites newer cloud saves with older ones, puts your folder back if linking fails, and has **Undo link**
+- Errors (like no internet) are now shown instead of failing silently
+- Settings moved to `%LOCALAPPDATA%\PC Savegame Manager` (your backup folder setting is carried over)
+
 ## 1.2 — 2025-12-12
 
 - New app logo
