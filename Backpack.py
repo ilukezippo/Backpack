@@ -4,7 +4,8 @@ Find, back up, restore and cloud-sync PC game saves and app data.
 
 Save locations come from the Ludusavi manifest (built from PCGamingWiki and
 hosted on GitHub), with a live PCGamingWiki lookup as a fallback.
-Only the Python standard library is needed.
+Needs only the Python standard library, plus py7zr for 7z backups
+(without it, backups are saved as ZIP).
 """
 
 import os
@@ -39,9 +40,9 @@ from tkinter import filedialog as _filedialog, messagebox as _messagebox, simple
 # -----------------------------------------------------------------------------
 APP_NAME = "Backpack"
 APP_TAGLINE = "Game & App Backup"
-APP_VERSION = "v1.3"
+APP_VERSION = "v1.4"
 APP_TITLE = f"{APP_NAME} – {APP_TAGLINE}"
-DATE_APP = "2026/11/21"
+DATE_APP = "2026/11/23"
 
 GITHUB_REPO_URL = "https://github.com/ilukezippo/Backpack"
 GITHUB_RELEASES_PAGE = GITHUB_REPO_URL + "/releases"
@@ -957,22 +958,59 @@ class Throttle:
             self.fn(min(100.0, max(0.0, pct)), *extra)
 
 
-# Already-compressed formats are stored as-is: much faster, same size
+# Already-compressed formats are stored as-is in ZIPs: much faster, same size
 _STORE_EXT = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".zip", ".7z", ".rar", ".gz", ".mp4", ".mkv",
               ".mp3", ".m4a", ".ogg", ".bundle", ".dds", ".pak"}
 
+try:   # 7z support (bundled in the .exe; from source: pip install py7zr)
+    import py7zr
+    from py7zr.io import BytesIOFactory as _P7Bytes
+    import py7zr.callbacks as _p7cb
+    HAVE_7Z = True
+except Exception:
+    py7zr = None
+    HAVE_7Z = False
 
-def make_backup(game_name, paths, backup_root, log, tag="", registry=(), kind="game", progress=None):
+BACKUP_EXTS = (".7z", ".zip")
+_7Z_FAST_ABOVE = 200 * 1024 * 1024   # bigger backups use a faster level (≈7x faster, ≈6% larger)
+
+
+def _7z_filters(total_bytes):
+    """LZMA2: 7-Zip's "Normal" level for typical saves, a fast level for big app data like Plex."""
+    return [{"id": py7zr.FILTER_LZMA2, "preset": 1 if total_bytes > _7Z_FAST_ABOVE else 5}]
+
+
+def _is_7z(path):
+    return path.lower().endswith(".7z")
+
+
+def _7z_read(path, names):
+    """Read a few small members of a .7z into memory -> {name: bytes}."""
+    with py7zr.SevenZipFile(path, "r") as z:
+        present = set(z.getnames())
+        want = [n for n in names if n in present]
+        if not want:
+            return {}
+        f = _P7Bytes(256 * 1024 * 1024)
+        z.extract(targets=want, factory=f)
+        return {k: v.read() for k, v in f.products.items()}
+
+
+def make_backup(game_name, paths, backup_root, log, tag="", registry=(), kind="game", progress=None, fmt="7z"):
     """
     paths: list of str, or dicts {"path": str, "exclude": [patterns]}.
-    registry: registry keys (e.g. 'HKCU\\Software\\X') exported into the ZIP.
+    registry: registry keys (e.g. 'HKCU\\Software\\X') exported into the backup.
+    fmt: "7z" (smaller) or "zip".
     """
+    if fmt == "7z" and not HAVE_7Z:
+        log("7z support isn't available (pip install py7zr), saving as ZIP instead.")
+        fmt = "zip"
     ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     name = safe_name(game_name)
     out_dir = os.path.join(backup_root, name)
     os.makedirs(out_dir, exist_ok=True)
-    zip_path = os.path.join(out_dir, f"{name}_{tag + '_' if tag else ''}{ts}.zip")
-    log(f"Creating backup: {zip_path}")
+    out_path = os.path.join(out_dir, f"{name}_{tag + '_' if tag else ''}{ts}.{fmt}")
+    log(f"Creating backup: {out_path}")
 
     records, regs, count, skipped, size = [], [], 0, 0, 0
 
@@ -999,13 +1037,23 @@ def make_backup(game_name, paths, backup_root, log, tag="", registry=(), kind="g
     total = sum(sizes) or 1
     reporter = Throttle(progress)
 
-    # 2. Write the ZIP
-    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+    # 2. Write the archive
+    if fmt == "7z":
+        arch = py7zr.SevenZipFile(out_path, "w", filters=_7z_filters(total))
+        add_file = lambda fpath, arc: arch.write(fpath, arc)          # noqa: E731
+        add_data = lambda data, arc: arch.writestr(data, arc)         # noqa: E731
+    else:
+        arch = zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6)
+
+        def add_file(fpath, arc):
+            ctype = zipfile.ZIP_STORED if os.path.splitext(fpath)[1].lower() in _STORE_EXT else zipfile.ZIP_DEFLATED
+            arch.write(fpath, arc, compress_type=ctype)
+
+        add_data = lambda data, arc: arch.writestr(arc, data)          # noqa: E731
+    try:
         for (fpath, arc), fsize in zip(plan, sizes):
             try:
-                ctype = zipfile.ZIP_STORED if os.path.splitext(fpath)[1].lower() in _STORE_EXT \
-                    else zipfile.ZIP_DEFLATED
-                z.write(fpath, arc, compress_type=ctype)
+                add_file(fpath, arc)
                 count += 1
             except Exception as e:
                 skipped += 1
@@ -1017,75 +1065,162 @@ def make_backup(game_name, paths, backup_root, log, tag="", registry=(), kind="g
             if data is None:
                 continue
             arc = f"__reg/{i}.reg"
-            z.writestr(arc, data)
+            add_data(data, arc)
             regs.append({"key": key, "file": arc})
             log(f"Saved registry settings: {key}")
         meta = {
             "game": game_name, "kind": kind, "paths": records, "registry": regs,
             "created": datetime.datetime.now().isoformat(timespec="seconds"), "app": APP_TITLE, "files": count,
         }
-        z.writestr(META_NAME, json.dumps(meta, ensure_ascii=False, indent=2))
+        add_data(json.dumps(meta, ensure_ascii=False, indent=2).encode("utf-8"), META_NAME)
+    finally:
+        arch.close()
     reporter(100, count, size, force=True)
-    log(f"Backup complete: {count:,} file(s), {human_size(size)}" + (f", {skipped} skipped" if skipped else "") + ".")
-    return zip_path, count
+    saved = os.path.getsize(out_path)
+    log(f"Backup complete: {count:,} file(s), {human_size(size)} → {human_size(saved)} {fmt.upper()}"
+        + (f", {skipped} skipped" if skipped else "") + ".")
+    return out_path, count
 
 
-def read_backup_meta(zip_path):
-    with zipfile.ZipFile(zip_path, "r") as z:
+_NOT_OURS = "This backup wasn't made by Backpack or PC Savegame Manager (no save-location data inside)."
+
+
+def read_backup_meta(path):
+    if _is_7z(path):
+        if not HAVE_7Z:
+            raise RuntimeError("Opening .7z backups needs 7z support (pip install py7zr).")
+        data = _7z_read(path, [META_NAME]).get(META_NAME)
+        if data is None:
+            raise RuntimeError(_NOT_OURS)
+        return json.loads(data.decode("utf-8"))
+    with zipfile.ZipFile(path, "r") as z:
         try:
             return json.loads(z.read(META_NAME).decode("utf-8"))
         except KeyError:
-            raise RuntimeError("This ZIP wasn't made by Backpack or PC Savegame Manager (no save-location data inside).")
+            raise RuntimeError(_NOT_OURS)
 
 
-def plan_restore(zip_path):
-    """-> (meta, [(ZipInfo, destination)], [existing destinations])."""
-    meta = read_backup_meta(zip_path)
+def _members(path):
+    """-> [(name, uncompressed size)] for every file in the backup."""
+    if _is_7z(path):
+        with py7zr.SevenZipFile(path, "r") as z:
+            return [(fi.filename.replace("\\", "/"), fi.uncompressed or 0) for fi in z.list() if not fi.is_directory]
+    with zipfile.ZipFile(path, "r") as z:
+        return [(zi.filename, zi.file_size) for zi in z.infolist() if not zi.is_dir()]
+
+
+def plan_restore(path):
+    """-> (meta, [(member name, size, destination)], [existing destinations])."""
+    meta = read_backup_meta(path)
     index_map = {p["index"]: p for p in meta.get("paths", [])}
     if not index_map and not meta.get("registry"):
         raise RuntimeError("The backup doesn't list any save locations.")
     items, existing = [], []
-    with zipfile.ZipFile(zip_path, "r") as z:
-        for zi in z.infolist():
-            if zi.filename == META_NAME or zi.is_dir():
-                continue
-            parts = zi.filename.split("/", 1)
-            if len(parts) != 2:
-                continue
-            try:
-                rec = index_map.get(int(parts[0]))
-            except ValueError:
-                continue
-            if not rec:
-                continue
-            base = os.path.normpath(rec["base"])
-            if rec["type"] == "dir":
-                dest = os.path.normpath(os.path.join(base, *parts[1].split("/")))
-                if not (dest.lower() + os.sep).startswith(base.lower().rstrip("\\/") + os.sep):
-                    continue  # refuse anything that would escape the save folder
-            else:
-                dest = base
-            items.append((zi, dest))
-            if os.path.exists(dest):
-                existing.append(dest)
+    for name, fsize in _members(path):
+        if name == META_NAME:
+            continue
+        parts = name.split("/", 1)
+        if len(parts) != 2:
+            continue
+        try:
+            rec = index_map.get(int(parts[0]))
+        except ValueError:
+            continue
+        if not rec:
+            continue
+        base = os.path.normpath(rec["base"])
+        if rec["type"] == "dir":
+            dest = os.path.normpath(os.path.join(base, *parts[1].split("/")))
+            if not (dest.lower() + os.sep).startswith(base.lower().rstrip("\\/") + os.sep):
+                continue  # refuse anything that would escape the save folder
+        else:
+            dest = base
+        items.append((name, fsize, dest))
+        if os.path.exists(dest):
+            existing.append(dest)
     return meta, items, existing
 
 
-def do_restore(zip_path, items, meta=None, log=None, progress=None):
+if HAVE_7Z:
+    class _P7Progress(_p7cb.ExtractCallback):
+        """Feeds py7zr's extraction progress into our percentage callback."""
+
+        def __init__(self, total, report):
+            self.total, self.report, self.done = total or 1, report, 0
+
+        def report_start_preparation(self):
+            pass
+
+        def report_start(self, processing_file_path, processing_bytes):
+            pass
+
+        def report_update(self, decompressed_bytes):
+            try:
+                self.done += int(float(decompressed_bytes))
+            except (TypeError, ValueError):
+                return
+            self.report(min(self.done * 100 / self.total, 100))
+
+        def report_end(self, processing_file_path, wrote_bytes):
+            pass
+
+        def report_warning(self, message):
+            pass
+
+        def report_postprocess(self):
+            pass
+
+
+def do_restore(path, items, meta=None, log=None, progress=None):
     count = 0
-    total = sum(zi.file_size for zi, _d in items) or 1
+    total = sum(sz for _n, sz, _d in items) or 1
     done = 0
     reporter = Throttle(progress)
-    with zipfile.ZipFile(zip_path, "r") as z:
-        for reg in (meta or {}).get("registry", []):
+    regs = (meta or {}).get("registry", [])
+
+    def restore_registry(read):
+        for reg in regs:
             try:
-                reg_import(z.read(reg["file"]))
+                reg_import(read(reg["file"]))
                 if log:
                     log(f"Restored registry settings: {reg['key']}")
             except Exception as e:
                 if log:
                     log(f"Couldn't restore registry settings {reg['key']}: {e}")
-        for zi, dest in items:
+
+    if _is_7z(path):
+        if not HAVE_7Z:
+            raise RuntimeError("Opening .7z backups needs 7z support (pip install py7zr).")
+        reg_data = _7z_read(path, [r["file"] for r in regs]) if regs else {}
+        restore_registry(lambda name: reg_data[name])
+        # 7z is a solid archive: unpack once into a temporary folder, then copy into place
+        tmp = tempfile.mkdtemp(prefix="backpack_restore_")
+        try:
+            names = [n for n, _s, _d in items]
+            if names:
+                with py7zr.SevenZipFile(path, "r") as z:
+                    z.extract(path=tmp, targets=names,
+                              callback=_P7Progress(total, lambda pct: reporter(pct * 0.8, count)))
+            for name, fsize, dest in items:
+                src = os.path.join(tmp, *name.split("/"))
+                if not os.path.isfile(src):
+                    if log:
+                        log(f"Missing in backup: {name}")
+                    continue
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                shutil.copy2(src, dest)
+                count += 1
+                done += fsize
+                reporter(80 + done * 20 / total, count)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        reporter(100, count, force=True)
+        return count
+
+    with zipfile.ZipFile(path, "r") as z:
+        restore_registry(z.read)
+        for name, fsize, dest in items:
+            zi = z.getinfo(name)
             os.makedirs(os.path.dirname(dest), exist_ok=True)
             with z.open(zi) as src, open(dest, "wb") as dst:
                 shutil.copyfileobj(src, dst)
@@ -1095,8 +1230,9 @@ def do_restore(zip_path, items, meta=None, log=None, progress=None):
             except Exception:
                 pass
             count += 1
-            done += zi.file_size
+            done += fsize
             reporter(done * 100 / total, count)
+    reporter(100, count, force=True)
     return count
 
 
@@ -1104,7 +1240,8 @@ def list_backups(backup_root):
     out = []
     if not os.path.isdir(backup_root):
         return out
-    for path in glob.glob(os.path.join(backup_root, "*", "*.zip")):
+    paths = [p for ext in BACKUP_EXTS for p in glob.glob(os.path.join(backup_root, "*", "*" + ext))]
+    for path in paths:
         try:
             st = os.stat(path)
             try:
@@ -2203,6 +2340,12 @@ class App(tk.Tk):
         self.backup_btn.pack(side=LEFT, padx=(12, 0), ipadx=10)
         self.backup_btn.state(["disabled"])
         self.busy_widgets.append(self.backup_btn)
+        r2 = ttk.Frame(c3, style="Card.TFrame")
+        r2.pack(fill="x", pady=(10, 0))
+        ttk.Label(r2, text=T("File type"), style="Card.TLabel").pack(side=LEFT, padx=(0, 10))
+        self._format_toggle(r2).pack(side=LEFT)
+        ttk.Label(r2, text=T("7z makes much smaller backups. ZIP opens on any PC without extra apps."),
+                  style="CardMuted.TLabel").pack(side=LEFT, padx=12)
 
         logwrap = tk.Frame(page, bg=C["bg"])
         tk.Label(logwrap, text=T("ACTIVITY"), bg=C["bg"], fg=C["faint"], font=self.F(8, "bold")).pack(anchor=W)
@@ -2215,6 +2358,37 @@ class App(tk.Tk):
         logwrap.pack(side="bottom", fill="x", pady=(12, 0))
         outer3.pack(side="bottom", fill="x", pady=(14, 0))
         outer2.pack(fill="both", expand=True, pady=(14, 0))
+
+    def backup_format(self):
+        fmt = self.settings.get("backup_format", "7z")
+        return "7z" if fmt == "7z" and HAVE_7Z else "zip"
+
+    def _format_toggle(self, parent):
+        """Segmented 7z | ZIP switch for the backup file type."""
+        box = tk.Frame(parent, bg=C["border"], padx=1, pady=1)
+        labels = {}
+
+        def paint():
+            cur = self.backup_format()
+            for fmt, lbl in labels.items():
+                on = fmt == cur
+                lbl.config(bg=C["accent"] if on else C["card2"], fg="white" if on else C["muted"])
+
+        def pick(fmt):
+            if fmt == "7z" and not HAVE_7Z:
+                self.status("7z support isn't available in this copy, so backups are saved as ZIP.", "warn")
+                return
+            self.settings.set("backup_format", fmt)
+            paint()
+            self.status(T("New backups will be saved as {fmt}.", fmt=fmt.upper()), "ok")
+
+        for fmt, text in (("7z", "7z"), ("zip", "ZIP")):
+            lbl = tk.Label(box, text=text, font=self.F(10), padx=12, pady=6, cursor="hand2")
+            lbl.pack(side=LEFT)
+            lbl.bind("<Button-1>", lambda e, f=fmt: pick(f))
+            labels[fmt] = lbl
+        paint()
+        return box
 
     def game_text(self):
         return self.entry_value(self.game_entry)
@@ -2434,10 +2608,11 @@ class App(tk.Tk):
         self.backup_many([(game, list(self.found_paths), (), "game")])
 
     def backup_many(self, jobs, parent=None):
-        """jobs: [(name, path items, registry keys, kind)] -> one ZIP each, with live progress."""
+        """jobs: [(name, path items, registry keys, kind)] -> one 7z/ZIP each, with live progress."""
         root = self.backup_dir.get().strip() or DEFAULT_BACKUP_DIR
         self.settings.set("backup_dir", root)
         total = len(jobs)
+        fmt = self.backup_format()
 
         def work():
             os.makedirs(root, exist_ok=True)
@@ -2451,7 +2626,8 @@ class App(tk.Tk):
                     # overall percentage across all jobs; text shows this item's files
                     one(((i - 1) * 100 + pct) / total, n, size)
 
-                made.append(make_backup(name, items, root, self.log, registry=regs, kind=kind, progress=prog))
+                made.append(make_backup(name, items, root, self.log, registry=regs, kind=kind, progress=prog,
+                                        fmt=fmt))
             return made
 
         def ok(made):
@@ -2507,7 +2683,7 @@ class App(tk.Tk):
         top = ttk.Frame(c, style="Card.TFrame")
         top.pack(fill="x")
         ttk.Label(top, text=T("Backups in your backup folder"), style="CardTitle.TLabel").pack(side=LEFT)
-        ttk.Button(top, text=T("Browse ZIP…"), command=self.browse_zip).pack(side=RIGHT)
+        ttk.Button(top, text=T("Browse backup…"), command=self.browse_zip).pack(side=RIGHT)
         ttk.Button(top, text=T("Refresh"), command=self.refresh_backups).pack(side=RIGHT, padx=6)
 
         self.restore_filter = tk.StringVar()
@@ -2563,7 +2739,7 @@ class App(tk.Tk):
                 "" if b["files"] is None else f"{b['files']:,}", human_size(b["size"])))
             n += 1
         self.restore_info.config(text=T("Select a backup to see where its files go.") if n else
-                                 T("No backups here yet. Make one on the Backup page, or use Browse ZIP… "
+                                 T("No backups here yet. Make one on the Games or Apps page, or use Browse backup… "
                                    "to pick one from somewhere else."))
 
     def _sel_backup(self):
@@ -2592,7 +2768,7 @@ class App(tk.Tk):
             self.restore_info.config(text=str(e))
 
     def browse_zip(self):
-        f = filedialog.askopenfilename(parent=self, filetypes=[(T("Backup ZIP"), "*.zip")],
+        f = filedialog.askopenfilename(parent=self, filetypes=[(T("Backups"), "*.7z *.zip"), ("7z", "*.7z"), ("ZIP", "*.zip")],
                                        initialdir=self.backup_dir.get())
         if not f:
             return
@@ -2646,7 +2822,7 @@ class App(tk.Tk):
                     if bases:
                         safety, _ = make_backup(game, bases, root, self.log, tag="before-restore",
                                                 registry=[r["key"] for r in meta.get("registry", [])],
-                                                kind=meta.get("kind", "game"))
+                                                kind=meta.get("kind", "game"), fmt=self.backup_format())
                 return do_restore(zp, items, meta, self.log, self.progress_cb(T("Restoring {name}…", name=game))), safety
 
             def done(res):
@@ -3076,7 +3252,7 @@ class ScanDialog(tk.Toplevel):
         body = tk.Frame(self, bg=C["bg"])
         body.pack(fill="both", expand=True, padx=22, pady=18)
         ttk.Label(body, text=T("{n} games with saves on this PC", n=len(self.hits)), font=app.F(15, "bold")).pack(anchor=W)
-        ttk.Label(body, text=T("Tick the games to back up. Each game gets its own ZIP. "
+        ttk.Label(body, text=T("Tick the games to back up. Each game gets its own backup file. "
                              "Double-click a game to open it on the Backup page."), style="Sub.TLabel",
                   wraplength=px(820)).pack(anchor=W, pady=(2, 4))
         synced = sum(1 for n, _ in self.hits if self.clouds.get(n, ("none",))[0] == "active")
@@ -3247,7 +3423,7 @@ AR.update({
     # scan dialog
     "Games found on this PC": "الألعاب الموجودة على هذا الجهاز",
     "{n} games with saves on this PC": "{n} لعبة لها ملفات حفظ على هذا الجهاز",
-    "Tick the games to back up. Each game gets its own ZIP. Double-click a game to open it on the Backup page.":
+    "Tick the games to back up. Each game gets its own backup file. Double-click a game to open it on the Backup page.":
         "حدّد الألعاب التي تريد نسخها احتياطيًا. كل لعبة في ملف مضغوط مستقل. انقر نقرًا مزدوجًا على لعبة لفتحها في صفحة الألعاب.",
     "Filter…": "تصفية…", "Locations": "الأماكن", "Close": "إغلاق",
     "Select all": "تحديد الكل", "Select none": "إلغاء التحديد",
@@ -3264,14 +3440,20 @@ AR.update({
     "Restore a backup": "استعادة نسخة احتياطية",
     "Put saves back where they came from. Files about to be replaced are backed up first.":
         "أعِد الملفات إلى أماكنها الأصلية. يتم نسخ الملفات التي سيتم استبدالها احتياطيًا أولاً.",
-    "Backups in your backup folder": "النسخ الاحتياطية في مجلدك", "Browse ZIP…": "اختيار ملف ZIP…",
+    "Backups in your backup folder": "النسخ الاحتياطية في مجلدك", "Browse backup…": "اختيار نسخة…",
     "Refresh": "تحديث", "Filter by name…": "تصفية بالاسم…", "Name": "الاسم", "Created": "التاريخ",
     "Show in Explorer": "عرض في المستكشف", "Reading backups…": "جارٍ قراءة النسخ الاحتياطية…",
     "Select a backup to see where its files go.": "اختر نسخة احتياطية لترى أين ستُعاد ملفاتها.",
-    "No backups here yet. Make one on the Backup page, or use Browse ZIP… to pick one from somewhere else.":
-        "لا توجد نسخ احتياطية هنا بعد. أنشئ واحدة من صفحة الألعاب أو التطبيقات، أو استخدم «اختيار ملف ZIP…».",
+    "No backups here yet. Make one on the Games or Apps page, or use Browse backup… to pick one from somewhere else.":
+        "لا توجد نسخ احتياطية هنا بعد. أنشئ واحدة من صفحة الألعاب أو التطبيقات، أو استخدم «اختيار نسخة…».",
+    "New backups will be saved as {fmt}.": "ستُحفظ النسخ الجديدة بصيغة {fmt}.",
+    "File type": "نوع الملف",
+    "7z makes much smaller backups. ZIP opens on any PC without extra apps.":
+        "7z أصغر حجمًا بكثير، وZIP يُفتح على أي جهاز.",
+    "7z support isn't available in this copy, so backups are saved as ZIP.":
+        "دعم 7z غير متوفر في هذه النسخة، لذلك تُحفظ النسخ بصيغة ZIP.",
     "Restores to:": "تُستعاد إلى:", "… and {n} more": "… و{n} أخرى", "Registry: {key}": "السجل: {key}",
-    "Backup ZIP": "نسخة احتياطية ZIP", "Select a backup first.": "اختر نسخة احتياطية أولاً.",
+    "Backups": "النسخ الاحتياطية", "Select a backup first.": "اختر نسخة احتياطية أولاً.",
     "There's nothing to restore in this backup.": "لا يوجد ما يمكن استعادته في هذه النسخة.",
     "Restore {n} file(s) for {name}?": "استعادة {n} ملف لـ {name}؟", "Restore {name}?": "استعادة {name}؟",
     "Its registry settings are restored too.": "ستتم استعادة إعدادات السجل أيضًا.",

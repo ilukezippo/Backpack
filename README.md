@@ -6,7 +6,7 @@
 
 <p align="center">
   <b>Pack up your game saves and app data. Unpack them anywhere.</b><br>
-  Backpack finds the saves of 22,000+ PC games and the data of apps like Plex Media Server, backs them up to ZIP files, and puts them back after you reinstall Windows or move to a new PC. It can also keep a game's saves in sync between PCs with Google Drive, OneDrive or Dropbox.
+  Backpack finds the saves of 22,000+ PC games and the data of apps like Plex Media Server, backs them up to small 7z (or ZIP) files, and puts them back after you reinstall Windows or move to a new PC. It can also keep a game's saves in sync between PCs with Google Drive, OneDrive or Dropbox.
 </p>
 
 <p align="center"><sub>Formerly <b>PC Savegame Manager</b>. Free, portable, English and العربية.</sub></p>
@@ -49,7 +49,7 @@
 
 Every PC game keeps its saves somewhere different: `Documents`, `Saved Games`, `AppData\Roaming`, `AppData\LocalLow`, a folder next to the game… and apps like Plex hide their whole library database in `AppData`. Finding all of that before you reinstall Windows or move to a new PC usually means a web search per game.
 
-Backpack does the search for you. It knows where 22,000+ games save (from PCGamingWiki's data), checks which of those folders exist on your PC, and zips them up in one click. Or let it scan your whole PC, tick what you want, and pack everything at once. Later, one click puts every file back where it came from.
+Backpack does the search for you. It knows where 22,000+ games save (from PCGamingWiki's data), checks which of those folders exist on your PC, and packs them into one small 7z file in one click. Or let it scan your whole PC, tick what you want, and pack everything at once. Later, one click puts every file back where it came from.
 
 It works for Steam, Epic, GOG, Xbox and other store games, games without a launcher, and emulators.
 
@@ -61,7 +61,9 @@ It works for Steam, Epic, GOG, Xbox and other store games, games without a launc
 2. Click **Find saves**. The save locations found on your PC are listed with their size (double-click one to open it). Missing one? Use **Add folder…** or **Add file…**.
 3. Choose a **Backup folder** if you don't want the default, then click **Back up**.
 
-You get a ZIP named after the game and the time, like `Hollow Knight_20261121_183005.zip`. Back up as often as you like: older backups are never overwritten.
+You get a file named after the game and the time, like `Hollow Knight_20261123_183005.7z`. Back up as often as you like: older backups are never overwritten.
+
+**7z or ZIP:** under the backup folder, **File type** picks the format. **7z** (the default) makes much smaller backups, often several times smaller than ZIP for save files and databases. **ZIP** opens on any PC without extra apps. Both restore the same way, and backups from older versions still restore.
 
 ### Back up every game at once
 
@@ -90,7 +92,7 @@ Supported apps: Plex Media Server, Jellyfin, Emby, Sonarr, Radarr, Prowlarr, qBi
 </p>
 <p align="center"><sub>All your game and app backups in one list. Select one to see where its files go before restoring.</sub></p>
 
-1. Open **Restore**. Your backups are listed, newest first. Select one to see where its files go, or use **Browse ZIP…** for a backup stored somewhere else.
+1. Open **Restore**. Your backups are listed, newest first. Select one to see where its files go, or use **Browse backup…** for a backup stored somewhere else.
 2. Click **Restore**. Every file goes back to the folder it came from. If files are already there, the app asks first and backs up your current saves before replacing them, so you can always go back.
 
 ## Sync saves between PCs
@@ -124,7 +126,7 @@ Use a separate cloud folder for each game, and never the root of your drive.
 - **Instant suggestions** as you type, offline, with abbreviations (`gta 5`, `rdr2`)
 - **Scan my PC** to find every game with saves and back up the ones you tick in one go
 - **App backups** for Plex Media Server and other apps, including their registry settings, plus your own custom apps
-- **Timestamped ZIP backups**, with several save folders or single save files per game
+- **Small 7z backups** (or ZIP if you prefer), timestamped, with several save folders or single save files per game
 - **Restore list** of all your backups, with a safety backup before anything is overwritten
 - **Cloud sync** across PCs with Google Drive, OneDrive or Dropbox, with undo
 - **Modern interface** with light and dark themes, sharp on high-DPI screens
@@ -147,7 +149,7 @@ Use a separate cloud folder for each game, and never the root of your drive.
 
 ## Build from source
 
-You need Python 3.9 or newer. The app only uses the Python standard library.
+You need Python 3.9 or newer. Besides the standard library, the app uses [py7zr](https://github.com/miurahr/py7zr) for 7z backups (`run.bat` and `build.bat` install it; without it, backups are saved as ZIP).
 
 ```bat
 git clone https://github.com/ilukezippo/Backpack.git
@@ -170,8 +172,8 @@ assets/, shots/          pictures for this page
 
 - Game names and save locations come from the [Ludusavi manifest](https://github.com/mtkennerly/ludusavi-manifest), which packs [PCGamingWiki](https://www.pcgamingwiki.com)'s save data into one file. The app downloads it from GitHub on first start (about 18 MB), keeps a compact copy, and checks for changes once a week. If a game isn't in it, the app asks the PCGamingWiki API directly.
 - Paths like `<winDocuments>` or `<base>` (the game's install folder) are turned into real folders on your PC, and only the ones that exist are shown.
-- Each backup ZIP has a small `__pcsm_paths.json` file inside that records where every file came from, so a restore can put them back. Backups from older versions still restore.
-- App backups also export the app's registry keys (`reg export`) into the ZIP, and a restore imports them back.
+- Each backup (7z or ZIP) has a small `__pcsm_paths.json` file inside that records where every file came from, so a restore can put them back. Backups from older versions still restore.
+- App backups also export the app's registry keys (`reg export`) into the backup, and a restore imports them back.
 - Cloud sync uses a Windows directory junction (`mklink /J`).
 - Settings and the game list are kept in `%LOCALAPPDATA%\Backpack`. See the [privacy policy](PRIVACY.md).
 

@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.4 — 2026-11-23
+
+- **7z backups**: new backups are saved as 7z by default, which is often several times smaller than ZIP (for example 2 MB of save files became under 1 KB, versus 6 KB as ZIP). Big app backups like Plex use a faster 7z level so they don't take ages
+- **File type** switch under the backup folder: pick 7z (smaller) or ZIP (opens on any PC)
+- Restore works with both 7z and ZIP backups, including all backups made by older versions
+- Restore progress now always reaches 100%
+
 ## 1.3 — 2026-11-21
 
 - **New name: Backpack – Game & App Backup** (formerly PC Savegame Manager), since it now backs up apps too. The download is now `Backpack.exe`; your settings and backups carry over, and old backups still restore
