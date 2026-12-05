@@ -1,11 +1,5 @@
 # Changelog
 
-## 1.5.1 — 2026-12-05
-
-- Recovering a very large unfinished backup (like a Plex library with hundreds of thousands of files) no longer looks frozen at "100%": after reading the backup, Backpack shows a second progress bar while it works out where every file goes, and that step is much faster
-- The status bar shows how many recoverable files were found while reading
-- Uses about 40% less memory while recovering
-
 ## 1.5 — 2026-12-05
 
 - **Fixed:** restoring a backup that never finished (for example a big Plex backup interrupted by closing the app, sleep or a full drive) failed with "File is not a zip file". Restore now recovers every file such a backup got to, shows it as **Unfinished** in the list, and asks where to put the files when an older backup doesn't say
@@ -14,6 +8,11 @@
 - Backpack checks there's enough free space before it starts a backup
 - Closing Backpack while a backup or restore is running now asks first
 - Selecting a large backup in Restore no longer freezes the window
+- **Fixed:** Backpack could stay "busy" forever (stuck at a percentage) when something went wrong during a task, or when it needed to ask you a question. Every task now always finishes and reports back
+- A **spinning circle** and a **timer** next to the percentage show that Backpack is still working
+- Reading an unfinished backup is faster on big backups (like Plex libraries with hundreds of thousands of files), skips over damaged parts instead of stopping, and shows how many files it has found
+- After reading, a second progress bar shows Backpack working out where each file goes
+- Damaged files are skipped (every recovered file is checked) and listed in the activity log
 
 ## 1.4 — 2026-11-23
 

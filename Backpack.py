@@ -42,7 +42,7 @@ from tkinter import filedialog as _filedialog, messagebox as _messagebox, simple
 # -----------------------------------------------------------------------------
 APP_NAME = "Backpack"
 APP_TAGLINE = "Game & App Backup"
-APP_VERSION = "v1.5.1"
+APP_VERSION = "v1.5"
 APP_TITLE = f"{APP_NAME} – {APP_TAGLINE}"
 DATE_APP = "2026/12/05"
 
@@ -1121,6 +1121,7 @@ def _zip_broken(path):
 
 
 _SALVAGE = {}
+entries_skipped = [0]   # bytes the last salvage had to skip over (damaged parts)
 
 
 def salvage_zip(path, progress=None):
@@ -1135,18 +1136,58 @@ def salvage_zip(path, progress=None):
     entries = {}
     size = st.st_size
     reporter = Throttle(progress)
-    with open(path, "rb") as f:
+    CHUNK = 32 * 1024 * 1024
+    with open(path, "rb", buffering=0) as f:
+        buf, buf_at = b"", 0            # read the file in big sequential chunks, not tiny seeks
+
+        def view(at, n):
+            nonlocal buf, buf_at
+            if at < buf_at or at + n > buf_at + len(buf):
+                f.seek(at)
+                buf, buf_at = f.read(max(n, CHUNK)), at
+            return buf[at - buf_at: at - buf_at + n]
+
+        def resync(start):
+            """Find the next plausible file header after a damaged spot (like 'zip -FF')."""
+            at = start
+            while at + 30 <= size:
+                chunk = view(at, CHUNK)
+                i = chunk.find(b"PK\x03\x04", 1 if at == start else 0)
+                if i < 0:
+                    at += max(1, len(chunk) - 3)
+                    continue
+                cand = at + i
+                hh = view(cand, 30)
+                if len(hh) == 30:
+                    _s, _v, fl, me, _mt, _md, _c, _cs, _us, nl, _xl = struct.unpack("<4sHHHHHIIIHH", hh)
+                    if me in (0, 8) and 0 < nl < 1024 and not fl & 0x08:
+                        return cand
+                at = cand + 1
+            return None
+
         pos = 0
+        skipped = 0
         while pos + 30 <= size:
-            f.seek(pos)
-            h = f.read(30)
-            if h[:4] != b"PK\x03\x04":
+            h = view(pos, 30)
+            if len(h) < 30:
                 break
+            if h[:4] != b"PK\x03\x04":
+                nxt = resync(pos)
+                if nxt is None:
+                    break
+                skipped += nxt - pos
+                pos = nxt
+                continue
             _sig, _ver, flag, method, mtime, mdate, crc, csize, usize, nlen, xlen = struct.unpack("<4sHHHHHIIIHH", h)
-            raw = f.read(nlen)
-            extra = f.read(xlen)
+            raw = view(pos + 30, nlen)
+            extra = view(pos + 30 + nlen, xlen)
             if flag & 0x08 or method not in (0, 8):
-                break                      # sizes only after the data (not written by Backpack): stop here
+                nxt = resync(pos)          # an entry this reader can't size: skip to the next one
+                if nxt is None:
+                    break
+                skipped += nxt - pos
+                pos = nxt
+                continue
             if csize == 0xFFFFFFFF or usize == 0xFFFFFFFF:       # ZIP64 sizes live in the extra field
                 i = 0
                 while i + 4 <= len(extra):
@@ -1161,11 +1202,18 @@ def salvage_zip(path, progress=None):
                     i += 4 + hlen
             data_off = pos + 30 + nlen + xlen
             if data_off + csize > size:
-                break                      # the entry that was being written when it stopped
+                nxt = resync(pos)          # cut off, or a damaged size: look for the next file
+                if nxt is None:
+                    break                  # the entry that was being written when it stopped
+                skipped += nxt - pos
+                pos = nxt
+                continue
             name = raw.decode("utf-8" if flag & 0x800 else "cp437", errors="replace")
             entries[name] = (data_off, csize, usize, method, crc, mdate, mtime)
             pos = data_off + csize
-            reporter(pos * 100 / size, len(entries))
+            reporter(pos * 100 / size, len(entries), pos)
+    reporter(100, len(entries), size, force=True)
+    entries_skipped[0] = skipped
     _SALVAGE[key] = entries
     return entries
 
@@ -1196,7 +1244,10 @@ def _salvage_read(path, e, out):
 
 def _salvage_bytes(path, e):
     buf = io.BytesIO()
-    return buf.getvalue() if _salvage_read(path, e, buf) else None
+    try:
+        return buf.getvalue() if _salvage_read(path, e, buf) else None
+    except (zlib.error, ValueError):
+        return None
 
 
 def _dos_ts(d, t):
@@ -1416,8 +1467,11 @@ def do_restore(path, items, meta=None, log=None, progress=None):
                 continue
             os.makedirs(os.path.dirname(dest), exist_ok=True)
             tmp = dest + ".backpack-tmp"
-            with open(tmp, "wb") as out:
-                good = _salvage_read(path, e, out)
+            try:
+                with open(tmp, "wb") as out:
+                    good = _salvage_read(path, e, out)
+            except (zlib.error, OSError, ValueError):
+                good = False
             if good:
                 os.replace(tmp, dest)
                 ts = _dos_ts(e[5], e[6])
@@ -2189,6 +2243,7 @@ class App(tk.Tk):
         self.busy = 0
         self.busy_widgets = []
         self.log_q = queue.Queue()
+        self.ui_q = queue.Queue()      # callables from worker threads, run on the UI thread
         self.current_page = None
         self.apps_loaded = False
 
@@ -2215,7 +2270,20 @@ class App(tk.Tk):
         """Thread-safe: workers call this; the UI thread writes it out."""
         self.log_q.put(f"{datetime.datetime.now():%H:%M:%S}  {text}")
 
+    def post(self, fn):
+        """Thread-safe: run fn on the UI thread. Worker threads must never touch Tk directly."""
+        self.ui_q.put(fn)
+
     def _drain_log(self):
+        for _ in range(200):
+            try:
+                fn = self.ui_q.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                fn()
+            except Exception:
+                traceback.print_exc()
         lines = []
         try:
             while True:
@@ -2228,7 +2296,21 @@ class App(tk.Tk):
                 self.log_text.insert("end", ln + "\n")
             self.log_text.see("end")
             self.log_text.config(state="disabled")
-        self.after(100, self._drain_log)
+        self.after(40, self._drain_log)
+
+    def _spin(self):
+        """Turns while Backpack is working. It is drawn by the UI thread: if it turns, the app is alive."""
+        if self._busy_since is None:
+            return
+        try:
+            self._spin_angle = (self._spin_angle - 12) % 360
+            self.spinner.itemconfig(self.spin_arc, start=self._spin_angle)
+            secs = int((datetime.datetime.now() - self._busy_since).total_seconds())
+            self.elapsed_lbl.config(text=f"{secs // 3600}:{secs // 60 % 60:02d}:{secs % 60:02d}" if secs >= 3600
+                                    else f"{secs // 60}:{secs % 60:02d}")
+        except tk.TclError:
+            return
+        self.after(50, self._spin)
 
     def set_progress(self, pct):
         """Show an exact percentage in the status bar (UI thread only)."""
@@ -2246,7 +2328,7 @@ class App(tk.Tk):
             extra = ""
             if count is not None:
                 extra = "  ·  " + T("{n} files", n=f"{count:,}") + (f", {human_size(size)}" if size is not None else "")
-            self.after(0, lambda: (self.set_progress(pct), self.status(f"{T(label)}  {pct:.0f}%{extra}")))
+            self.post(lambda: (self.set_progress(pct), self.status(f"{T(label)}  {pct:.0f}%{extra}")))
         return cb
 
     def status(self, text, kind="info"):
@@ -2259,13 +2341,15 @@ class App(tk.Tk):
         self.status(T(label))
 
         def worker():
+            # Python deletes "e" when the except block ends, so the error must be passed by value:
+            # a lambda that refers to "e" later fails, and the app would stay "busy" forever.
             try:
                 res = work()
-            except Exception as e:
-                tb = traceback.format_exc()
-                self.after(0, lambda: self._done(False, (e, tb), on_ok, on_err))
+            except BaseException as exc:            # noqa: BLE001 - always report back to the UI
+                payload = (exc, traceback.format_exc())
+                self.post(lambda p=payload: self._done(False, p, on_ok, on_err))
             else:
-                self.after(0, lambda: self._done(True, res, on_ok, on_err))
+                self.post(lambda r=res: self._done(True, r, on_ok, on_err))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -2291,13 +2375,21 @@ class App(tk.Tk):
         if on:
             self.progress.pack(side=RIGHT, padx=(0, 14))
             self.pct_lbl.pack(side=RIGHT, padx=(0, 8))
+            self.spinner.pack(side=RIGHT, padx=(0, 6))
+            self.elapsed_lbl.pack(side=RIGHT, padx=(0, 8))
             self.pct_lbl.config(text="")
             self.progress.config(mode="indeterminate", value=0)
             self.progress.start(12)
+            if self._busy_since is None:
+                self._busy_since = datetime.datetime.now()
+                self._spin()
         else:
             self.progress.stop()
             self.progress.pack_forget()
             self.pct_lbl.pack_forget()
+            self.spinner.pack_forget()
+            self.elapsed_lbl.pack_forget()
+            self._busy_since = None
         for w in self.busy_widgets:
             try:
                 if w.winfo_exists():
@@ -2370,6 +2462,13 @@ class App(tk.Tk):
         self.progress = ttk.Progressbar(status, mode="indeterminate", length=px(200), maximum=100)
         self.pct_lbl = tk.Label(status, text="", bg=C["side"], fg=C["text"], font=self.F(9, "bold"),
                                 width=5, anchor=E)
+        sz = px(18)
+        self.spinner = tk.Canvas(status, width=sz, height=sz, bg=C["side"], highlightthickness=0, bd=0)
+        self.spin_arc = self.spinner.create_arc(2, 2, sz - 2, sz - 2, start=0, extent=100, style="arc",
+                                                outline=C["accent_hi"], width=max(2, px(2)))
+        self.elapsed_lbl = tk.Label(status, text="", bg=C["side"], fg=C["muted"], font=self.F(9), anchor=E)
+        self._spin_angle = 0
+        self._busy_since = None
 
         self.pages = {}
         self.page_host = tk.Frame(main, bg=C["bg"])
@@ -2645,11 +2744,11 @@ class App(tk.Tk):
             def prog(got, total):
                 if total:
                     p = got * 100 / total
-                    self.after(0, lambda: (self.db_lbl.config(text=T("Downloading game list…") + f" {p:.0f}%"),
+                    self.post(lambda: (self.db_lbl.config(text=T("Downloading game list…") + f" {p:.0f}%"),
                                            self.set_progress(p),
                                            self.status(T("Downloading game list…") + f"  {p:.0f}%")))
                 else:
-                    self.after(0, lambda: self.db_lbl.config(text=T("Downloading game list…") + f" {human_size(got)}"))
+                    self.post(lambda: self.db_lbl.config(text=T("Downloading game list…") + f" {human_size(got)}"))
 
             try:
                 return download_index(old, prog), None
@@ -2695,8 +2794,8 @@ class App(tk.Tk):
             except Exception as e:
                 res = []
                 msg = T("PCGamingWiki suggestions failed: {err}", err=describe_net_error(e))
-                self.after(0, lambda: self.status(msg, "error"))
-            self.after(0, lambda: deliver(res))
+                self.post(lambda: self.status(msg, "error"))
+            self.post(lambda: deliver(res))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -2787,7 +2886,7 @@ class App(tk.Tk):
                     if t.exists(iid) and t.set(iid, "path") == dict(rows)[iid]:
                         t.set(iid, "files", f"{n:,}")
                         t.set(iid, "size", human_size(sz))
-            self.after(0, apply)
+            self.post(apply)
 
         threading.Thread(target=sizes, daemon=True).start()
 
@@ -2891,7 +2990,7 @@ class App(tk.Tk):
                     clouds[name] = cloud_status(entry, ctx)
                 if i % 200 == 0:
                     pct, n = i * 100 / total, len(hits)
-                    self.after(0, lambda pct=pct, n=n: (self.set_progress(pct), self.status(
+                    self.post(lambda pct=pct, n=n: (self.set_progress(pct), self.status(
                         T("Scanning your PC…") + f"  {pct:.0f}%  ·  " + T("{n} game(s) with saves so far", n=n))))
             return hits, clouds
 
@@ -3004,7 +3103,7 @@ class App(tk.Tk):
             def show():
                 if self._sel_backup() == p:
                     self.restore_info.config(text=txt)
-            self.after(0, show)
+            self.post(show)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -3093,7 +3192,8 @@ class App(tk.Tk):
                 t0 = datetime.datetime.now()
                 entries = salvage_zip(zp, self.progress_cb(T("Reading the unfinished backup…")))
                 self.log(f"Found {len(entries):,} recoverable file(s) in "
-                         f"{(datetime.datetime.now() - t0).seconds} s.")
+                         f"{(datetime.datetime.now() - t0).seconds} s."
+                         + (f" Skipped {human_size(entries_skipped[0])} of damaged data." if entries_skipped[0] else ""))
             return plan_restore(zp, dest_map, self.progress_cb(T("Checking where the files go…")))
 
         def err(e):
@@ -3204,7 +3304,7 @@ class App(tk.Tk):
                 if self.apps_ct.tree.exists(n) and has:
                     self.apps_ct.tree.set(n, "size", human_size(t))
                     self._apps_count()
-            self.after(0, apply)
+            self.post(apply)
 
     def _apps_count(self):
         names = [n for n in self.apps if n in self.apps_ct.checked]
@@ -3519,7 +3619,7 @@ class App(tk.Tk):
                     if messagebox.askyesno(APP_NAME, T("Version {v} is available.\n\nOpen the download page?", v=tag),
                                            parent=self):
                         webbrowser.open(GITHUB_RELEASES_PAGE)
-                self.after(0, ask)
+                self.post(ask)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -3594,11 +3694,14 @@ class ScanDialog(tk.Toplevel):
             self.sizes[name] = total
 
             def apply(n=name, t=total):
-                if self.winfo_exists() and self.ct.tree.exists(n):
-                    self.ct.tree.set(n, "size", human_size(t))
-                    self.update_count()
+                try:
+                    if self.winfo_exists() and self.ct.tree.exists(n):
+                        self.ct.tree.set(n, "size", human_size(t))
+                        self.update_count()
+                except tk.TclError:
+                    pass
             try:
-                self.after(0, apply)
+                self.app.post(apply)
             except Exception:
                 return
 
