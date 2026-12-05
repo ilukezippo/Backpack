@@ -42,7 +42,7 @@ from tkinter import filedialog as _filedialog, messagebox as _messagebox, simple
 # -----------------------------------------------------------------------------
 APP_NAME = "Backpack"
 APP_TAGLINE = "Game & App Backup"
-APP_VERSION = "v1.5"
+APP_VERSION = "v1.5.1"
 APP_TITLE = f"{APP_NAME} – {APP_TAGLINE}"
 DATE_APP = "2026/12/05"
 
@@ -1163,21 +1163,21 @@ def salvage_zip(path, progress=None):
             if data_off + csize > size:
                 break                      # the entry that was being written when it stopped
             name = raw.decode("utf-8" if flag & 0x800 else "cp437", errors="replace")
-            entries[name] = {"off": data_off, "csize": csize, "usize": usize, "method": method, "crc": crc,
-                             "dostime": (mdate, mtime)}
+            entries[name] = (data_off, csize, usize, method, crc, mdate, mtime)
             pos = data_off + csize
-            reporter(pos * 100 / size)
+            reporter(pos * 100 / size, len(entries))
     _SALVAGE[key] = entries
     return entries
 
 
 def _salvage_read(path, e, out):
     """Copy one salvaged entry's data into the open file 'out'. Returns False if it is damaged."""
+    off, csize, _usize, method, want_crc, _d, _t = e
     crc = 0
-    dec = zlib.decompressobj(-15) if e["method"] == 8 else None
+    dec = zlib.decompressobj(-15) if method == 8 else None
     with open(path, "rb") as f:
-        f.seek(e["off"])
-        left = e["csize"]
+        f.seek(off)
+        left = csize
         while left > 0:
             chunk = f.read(min(left, 4 * 1024 * 1024))
             if not chunk:
@@ -1191,7 +1191,7 @@ def _salvage_read(path, e, out):
             tail = dec.flush()
             crc = zlib.crc32(tail, crc)
             out.write(tail)
-    return (crc & 0xFFFFFFFF) == e["crc"]
+    return (crc & 0xFFFFFFFF) == want_crc
 
 
 def _salvage_bytes(path, e):
@@ -1199,8 +1199,7 @@ def _salvage_bytes(path, e):
     return buf.getvalue() if _salvage_read(path, e, buf) else None
 
 
-def _dos_ts(dostime):
-    d, t = dostime
+def _dos_ts(d, t):
     try:
         return datetime.datetime((d >> 9) + 1980, (d >> 5) & 0xF, d & 0x1F,
                                  t >> 11, (t >> 5) & 0x3F, (t & 0x1F) * 2).timestamp()
@@ -1239,7 +1238,7 @@ def _members(path):
         with py7zr.SevenZipFile(path, "r") as z:
             return [(fi.filename.replace("\\", "/"), fi.uncompressed or 0) for fi in z.list() if not fi.is_directory]
     if _zip_broken(path):
-        return [(n, e["usize"]) for n, e in salvage_zip(path).items() if not n.endswith("/")]
+        return [(n, e[2]) for n, e in salvage_zip(path).items() if not n.endswith("/")]
     with zipfile.ZipFile(path, "r") as z:
         return [(zi.filename, zi.file_size) for zi in z.infolist() if not zi.is_dir()]
 
@@ -1261,7 +1260,26 @@ def guess_destinations(name, groups):
     return None
 
 
-def plan_restore(path, dest_map=None):
+class _Exists:
+    """os.path.exists for many files, using one directory listing per folder (much faster on Windows)."""
+
+    def __init__(self):
+        self.dirs = {}
+
+    def __call__(self, p):
+        d, name = os.path.split(p)
+        key = os.path.normcase(d)
+        names = self.dirs.get(key)
+        if names is None:
+            try:
+                names = {os.path.normcase(n) for n in os.listdir(d)}
+            except OSError:
+                names = set()
+            self.dirs[key] = names
+        return os.path.normcase(name) in names
+
+
+def plan_restore(path, dest_map=None, progress=None):
     """
     -> (meta, [(member name, size, destination)], [existing destinations]).
     For an unfinished old-style ZIP (no save-location list inside) this raises NeedDestinations,
@@ -1270,8 +1288,8 @@ def plan_restore(path, dest_map=None):
     try:
         meta = read_backup_meta(path)
     except IncompleteBackup:
-        groups = sorted({int(n.split("/", 1)[0]) for n, _s in _members(path)
-                         if "/" in n and n.split("/", 1)[0].isdigit()})
+        groups = sorted({int(n[:n.index("/")]) for n in salvage_zip(path)
+                         if "/" in n and n[:n.index("/")].isdigit()})
         if not dest_map:
             raise NeedDestinations(os.path.basename(os.path.dirname(path)), groups)
         meta = {"game": os.path.basename(os.path.dirname(path)), "incomplete": True,
@@ -1283,7 +1301,12 @@ def plan_restore(path, dest_map=None):
     if not index_map and not meta.get("registry"):
         raise RuntimeError("The backup doesn't list any save locations.")
     items, existing = [], []
-    for name, fsize in _members(path):
+    exists = _Exists()
+    reporter = Throttle(progress)
+    members = _members(path)
+    total = len(members) or 1
+    for k, (name, fsize) in enumerate(members):
+        reporter(k * 100 / total, k)
         if name == META_NAME:
             continue
         parts = name.split("/", 1)
@@ -1303,7 +1326,7 @@ def plan_restore(path, dest_map=None):
         else:
             dest = base
         items.append((name, fsize, dest))
-        if os.path.exists(dest):
+        if exists(dest):
             existing.append(dest)
     return meta, items, existing
 
@@ -1397,7 +1420,7 @@ def do_restore(path, items, meta=None, log=None, progress=None):
                 good = _salvage_read(path, e, out)
             if good:
                 os.replace(tmp, dest)
-                ts = _dos_ts(e["dostime"])
+                ts = _dos_ts(e[5], e[6])
                 if ts:
                     try:
                         os.utime(dest, (ts, ts))
@@ -3067,8 +3090,11 @@ class App(tk.Tk):
         def plan():
             if not _is_7z(zp) and _zip_broken(zp):
                 self.log(f"Reading unfinished backup: {zp}")
-                salvage_zip(zp, self.progress_cb(T("Reading the unfinished backup…")))
-            return plan_restore(zp, dest_map)
+                t0 = datetime.datetime.now()
+                entries = salvage_zip(zp, self.progress_cb(T("Reading the unfinished backup…")))
+                self.log(f"Found {len(entries):,} recoverable file(s) in "
+                         f"{(datetime.datetime.now() - t0).seconds} s.")
+            return plan_restore(zp, dest_map, self.progress_cb(T("Checking where the files go…")))
 
         def err(e):
             if isinstance(e, NeedDestinations):
@@ -3712,7 +3738,7 @@ AR.update({
         "لا توجد نسخ احتياطية هنا بعد. أنشئ واحدة من صفحة الألعاب أو التطبيقات، أو استخدم «اختيار نسخة…».",
     "New backups will be saved as {fmt}.": "ستُحفظ النسخ الجديدة بصيغة {fmt}.",
     "File type": "نوع الملف",
-    "Unfinished": "غير مكتملة",
+    "Unfinished": "غير مكتملة", "Checking where the files go…": "جارٍ تحديد أماكن الملفات…",
     "This backup was never finished. Click Restore to recover the files it contains.":
         "هذه النسخة لم تكتمل. اضغط «استعادة» لاسترجاع الملفات الموجودة فيها.", "Reading the unfinished backup…": "جارٍ قراءة النسخة غير المكتملة…",
     "This backup was never finished (Backpack was closed, or the PC slept or ran out of space while it was being made). Everything it got to is recovered; files after the point where it stopped are missing.":
