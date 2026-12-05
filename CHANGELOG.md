@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.5 — 2026-12-05
+
+- **Fixed:** restoring a backup that never finished (for example a big Plex backup interrupted by closing the app, sleep or a full drive) failed with "File is not a zip file". Restore now recovers every file such a backup got to, shows it as **Unfinished** in the list, and asks where to put the files when an older backup doesn't say
+- Backups are written as `.partial` and only get their real name when complete, so an interrupted backup is never mistaken for a finished one
+- The list of where files go (and app registry settings) is now saved at the start of every backup, so even an interrupted one restores to the right places
+- Backpack checks there's enough free space before it starts a backup
+- Closing Backpack while a backup or restore is running now asks first
+- Selecting a large backup in Restore no longer freezes the window
+
 ## 1.4 — 2026-11-23
 
 - **7z backups**: new backups are saved as 7z by default, which is often several times smaller than ZIP (for example 2 MB of save files became under 1 KB, versus 6 KB as ZIP). Big app backups like Plex use a faster 7z level so they don't take ages

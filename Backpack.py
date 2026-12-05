@@ -20,6 +20,8 @@ import stat
 import queue
 import shutil
 import zipfile
+import struct
+import zlib
 import threading
 import datetime
 import subprocess
@@ -40,9 +42,9 @@ from tkinter import filedialog as _filedialog, messagebox as _messagebox, simple
 # -----------------------------------------------------------------------------
 APP_NAME = "Backpack"
 APP_TAGLINE = "Game & App Backup"
-APP_VERSION = "v1.4"
+APP_VERSION = "v1.5"
 APP_TITLE = f"{APP_NAME} – {APP_TAGLINE}"
-DATE_APP = "2026/11/23"
+DATE_APP = "2026/12/05"
 
 GITHUB_REPO_URL = "https://github.com/ilukezippo/Backpack"
 GITHUB_RELEASES_PAGE = GITHUB_REPO_URL + "/releases"
@@ -1036,8 +1038,17 @@ def make_backup(game_name, paths, backup_root, log, tag="", registry=(), kind="g
             sizes.append(0)
     total = sum(sizes) or 1
     reporter = Throttle(progress)
+    try:
+        free = shutil.disk_usage(out_dir).free
+    except OSError:
+        free = None
+    if free is not None and free < total * (0.6 if fmt == "7z" else 1.0) + 50 * 1024 * 1024:
+        raise RuntimeError(f"Not enough free space on the backup drive: the backup needs up to "
+                           f"{human_size(total)}, but only {human_size(free)} is free.")
 
-    # 2. Write the archive
+    # 2. Write the archive. It is written as "<name>.partial" and only renamed when complete,
+    #    and its save-location list goes in FIRST, so even an interrupted backup can be recovered.
+    final_path, out_path = out_path, out_path + ".partial"
     if fmt == "7z":
         arch = py7zr.SevenZipFile(out_path, "w", filters=_7z_filters(total))
         add_file = lambda fpath, arc: arch.write(fpath, arc)          # noqa: E731
@@ -1051,15 +1062,6 @@ def make_backup(game_name, paths, backup_root, log, tag="", registry=(), kind="g
 
         add_data = lambda data, arc: arch.writestr(arc, data)          # noqa: E731
     try:
-        for (fpath, arc), fsize in zip(plan, sizes):
-            try:
-                add_file(fpath, arc)
-                count += 1
-            except Exception as e:
-                skipped += 1
-                log(f"Skipped {fpath}: {e}")
-            size += fsize
-            reporter(size * 100 / total, count, size)
         for i, key in enumerate(registry or ()):
             data = reg_export(key)
             if data is None:
@@ -1070,11 +1072,23 @@ def make_backup(game_name, paths, backup_root, log, tag="", registry=(), kind="g
             log(f"Saved registry settings: {key}")
         meta = {
             "game": game_name, "kind": kind, "paths": records, "registry": regs,
-            "created": datetime.datetime.now().isoformat(timespec="seconds"), "app": APP_TITLE, "files": count,
+            "created": datetime.datetime.now().isoformat(timespec="seconds"), "app": APP_TITLE,
+            "files": len(plan),
         }
         add_data(json.dumps(meta, ensure_ascii=False, indent=2).encode("utf-8"), META_NAME)
+        for (fpath, arc), fsize in zip(plan, sizes):
+            try:
+                add_file(fpath, arc)
+                count += 1
+            except Exception as e:
+                skipped += 1
+                log(f"Skipped {fpath}: {e}")
+            size += fsize
+            reporter(size * 100 / total, count, size)
     finally:
         arch.close()
+    os.replace(out_path, final_path)
+    out_path = final_path
     reporter(100, count, size, force=True)
     saved = os.path.getsize(out_path)
     log(f"Backup complete: {count:,} file(s), {human_size(size)} → {human_size(saved)} {fmt.upper()}"
@@ -1085,7 +1099,116 @@ def make_backup(game_name, paths, backup_root, log, tag="", registry=(), kind="g
 _NOT_OURS = "This backup wasn't made by Backpack or PC Savegame Manager (no save-location data inside)."
 
 
-def read_backup_meta(path):
+class IncompleteBackup(Exception):
+    """A ZIP whose writing never finished: the data is there, the closing table of contents isn't."""
+
+
+class NeedDestinations(Exception):
+    """An unfinished old-style backup doesn't say where its files go; the user has to choose."""
+
+    def __init__(self, name, groups):
+        super().__init__(name)
+        self.name, self.groups = name, groups
+
+
+def _zip_broken(path):
+    try:
+        zipfile.ZipFile(path).close()
+        return False
+    except zipfile.BadZipFile:
+        with open(path, "rb") as f:
+            return f.read(4) == b"PK\x03\x04"      # starts like a ZIP: it was just never finished
+
+
+_SALVAGE = {}
+
+
+def salvage_zip(path, progress=None):
+    """
+    Read an unfinished ZIP entry by entry from the start, like 'zip -FF' does.
+    -> {name: entry}, in archive order. The last entry, if cut off, is left out.
+    """
+    st = os.stat(path)
+    key = (os.path.normcase(path), st.st_size, st.st_mtime)
+    if key in _SALVAGE:
+        return _SALVAGE[key]
+    entries = {}
+    size = st.st_size
+    reporter = Throttle(progress)
+    with open(path, "rb") as f:
+        pos = 0
+        while pos + 30 <= size:
+            f.seek(pos)
+            h = f.read(30)
+            if h[:4] != b"PK\x03\x04":
+                break
+            _sig, _ver, flag, method, mtime, mdate, crc, csize, usize, nlen, xlen = struct.unpack("<4sHHHHHIIIHH", h)
+            raw = f.read(nlen)
+            extra = f.read(xlen)
+            if flag & 0x08 or method not in (0, 8):
+                break                      # sizes only after the data (not written by Backpack): stop here
+            if csize == 0xFFFFFFFF or usize == 0xFFFFFFFF:       # ZIP64 sizes live in the extra field
+                i = 0
+                while i + 4 <= len(extra):
+                    hid, hlen = struct.unpack("<HH", extra[i:i + 4])
+                    if hid == 0x0001:
+                        vals = list(struct.unpack("<" + "Q" * (hlen // 8), extra[i + 4:i + 4 + (hlen // 8) * 8]))
+                        if usize == 0xFFFFFFFF and vals:
+                            usize = vals.pop(0)
+                        if csize == 0xFFFFFFFF and vals:
+                            csize = vals.pop(0)
+                        break
+                    i += 4 + hlen
+            data_off = pos + 30 + nlen + xlen
+            if data_off + csize > size:
+                break                      # the entry that was being written when it stopped
+            name = raw.decode("utf-8" if flag & 0x800 else "cp437", errors="replace")
+            entries[name] = {"off": data_off, "csize": csize, "usize": usize, "method": method, "crc": crc,
+                             "dostime": (mdate, mtime)}
+            pos = data_off + csize
+            reporter(pos * 100 / size)
+    _SALVAGE[key] = entries
+    return entries
+
+
+def _salvage_read(path, e, out):
+    """Copy one salvaged entry's data into the open file 'out'. Returns False if it is damaged."""
+    crc = 0
+    dec = zlib.decompressobj(-15) if e["method"] == 8 else None
+    with open(path, "rb") as f:
+        f.seek(e["off"])
+        left = e["csize"]
+        while left > 0:
+            chunk = f.read(min(left, 4 * 1024 * 1024))
+            if not chunk:
+                return False
+            left -= len(chunk)
+            if dec:
+                chunk = dec.decompress(chunk)
+            crc = zlib.crc32(chunk, crc)
+            out.write(chunk)
+        if dec:
+            tail = dec.flush()
+            crc = zlib.crc32(tail, crc)
+            out.write(tail)
+    return (crc & 0xFFFFFFFF) == e["crc"]
+
+
+def _salvage_bytes(path, e):
+    buf = io.BytesIO()
+    return buf.getvalue() if _salvage_read(path, e, buf) else None
+
+
+def _dos_ts(dostime):
+    d, t = dostime
+    try:
+        return datetime.datetime((d >> 9) + 1980, (d >> 5) & 0xF, d & 0x1F,
+                                 t >> 11, (t >> 5) & 0x3F, (t & 0x1F) * 2).timestamp()
+    except ValueError:
+        return None
+
+
+def read_backup_meta(path, salvage=True):
     if _is_7z(path):
         if not HAVE_7Z:
             raise RuntimeError("Opening .7z backups needs 7z support (pip install py7zr).")
@@ -1093,6 +1216,16 @@ def read_backup_meta(path):
         if data is None:
             raise RuntimeError(_NOT_OURS)
         return json.loads(data.decode("utf-8"))
+    if _zip_broken(path):
+        if not salvage:
+            raise IncompleteBackup(path)
+        e = salvage_zip(path).get(META_NAME)
+        data = _salvage_bytes(path, e) if e else None
+        if data is None:
+            raise IncompleteBackup(path)       # older backups stored this list at the end
+        meta = json.loads(data.decode("utf-8"))
+        meta["incomplete"] = True
+        return meta
     with zipfile.ZipFile(path, "r") as z:
         try:
             return json.loads(z.read(META_NAME).decode("utf-8"))
@@ -1105,13 +1238,47 @@ def _members(path):
     if _is_7z(path):
         with py7zr.SevenZipFile(path, "r") as z:
             return [(fi.filename.replace("\\", "/"), fi.uncompressed or 0) for fi in z.list() if not fi.is_directory]
+    if _zip_broken(path):
+        return [(n, e["usize"]) for n, e in salvage_zip(path).items() if not n.endswith("/")]
     with zipfile.ZipFile(path, "r") as z:
         return [(zi.filename, zi.file_size) for zi in z.infolist() if not zi.is_dir()]
 
 
-def plan_restore(path):
-    """-> (meta, [(member name, size, destination)], [existing destinations])."""
-    meta = read_backup_meta(path)
+def guess_destinations(name, groups):
+    """Best guess for where an unfinished old backup's folders go: {index: {"path", "exclude"}} or None."""
+    app = next((a for a in APP_CATALOG if safe_name(a["name"]) == name or a["name"] == name), None)
+    if app:
+        items = resolve_app(app)["items"]
+        if not items:   # app not installed yet: use its usual folder
+            ctx = path_context()
+            p = app["paths"][0] if app.get("paths") else None
+            if p:
+                for k, v in ctx.fixed.items():
+                    p = p.replace(k, v)
+                items = [{"path": os.path.normpath(os.path.expandvars(p)), "exclude": list(app.get("exclude", []))}]
+        if items and len(groups) <= len(items):
+            return {g: items[i] for i, g in enumerate(sorted(groups))}
+    return None
+
+
+def plan_restore(path, dest_map=None):
+    """
+    -> (meta, [(member name, size, destination)], [existing destinations]).
+    For an unfinished old-style ZIP (no save-location list inside) this raises NeedDestinations,
+    and is called again with dest_map = {index: {"path": folder, "exclude": [...]}}.
+    """
+    try:
+        meta = read_backup_meta(path)
+    except IncompleteBackup:
+        groups = sorted({int(n.split("/", 1)[0]) for n, _s in _members(path)
+                         if "/" in n and n.split("/", 1)[0].isdigit()})
+        if not dest_map:
+            raise NeedDestinations(os.path.basename(os.path.dirname(path)), groups)
+        meta = {"game": os.path.basename(os.path.dirname(path)), "incomplete": True,
+                "kind": "app" if any(safe_name(a["name"]) == os.path.basename(os.path.dirname(path))
+                                     for a in APP_CATALOG) else "game",
+                "paths": [{"index": g, "type": "dir", "base": dest_map[g]["path"],
+                           "exclude": dest_map[g].get("exclude", [])} for g in groups if g in dest_map]}
     index_map = {p["index"]: p for p in meta.get("paths", [])}
     if not index_map and not meta.get("registry"):
         raise RuntimeError("The backup doesn't list any save locations.")
@@ -1217,6 +1384,35 @@ def do_restore(path, items, meta=None, log=None, progress=None):
         reporter(100, count, force=True)
         return count
 
+    if _zip_broken(path):     # unfinished ZIP: read entry by entry
+        entries = salvage_zip(path)
+        restore_registry(lambda name: _salvage_bytes(path, entries[name]))
+        for name, fsize, dest in items:
+            e = entries.get(name)
+            if not e:
+                continue
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            tmp = dest + ".backpack-tmp"
+            with open(tmp, "wb") as out:
+                good = _salvage_read(path, e, out)
+            if good:
+                os.replace(tmp, dest)
+                ts = _dos_ts(e["dostime"])
+                if ts:
+                    try:
+                        os.utime(dest, (ts, ts))
+                    except OSError:
+                        pass
+                count += 1
+            else:
+                os.remove(tmp)
+                if log:
+                    log(f"Damaged in backup, skipped: {name}")
+            done += fsize
+            reporter(done * 100 / total, count)
+        reporter(100, count, force=True)
+        return count
+
     with zipfile.ZipFile(path, "r") as z:
         restore_registry(z.read)
         for name, fsize, dest in items:
@@ -1240,12 +1436,15 @@ def list_backups(backup_root):
     out = []
     if not os.path.isdir(backup_root):
         return out
-    paths = [p for ext in BACKUP_EXTS for p in glob.glob(os.path.join(backup_root, "*", "*" + ext))]
+    paths = [p for ext in BACKUP_EXTS + (".zip.partial",)
+             for p in glob.glob(os.path.join(backup_root, "*", "*" + ext))]
     for path in paths:
         try:
             st = os.stat(path)
             try:
-                meta = read_backup_meta(path)
+                meta = read_backup_meta(path, salvage=False)
+            except IncompleteBackup:
+                meta = {"game": os.path.basename(os.path.dirname(path)), "kind": "incomplete", "files": None}
             except Exception:
                 continue
             game = meta.get("game") or os.path.basename(os.path.dirname(path))
@@ -1982,6 +2181,7 @@ class App(tk.Tk):
         dark_title_bar(self)
 
         self.bind_all("<Button-1>", self._global_click, add="+")
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.bind("<Configure>", lambda e: self.ac.hide() if e.widget is self else None, add="+")
         self.after(100, self._drain_log)
         self.after(50, self.load_index)
@@ -2166,6 +2366,13 @@ class App(tk.Tk):
         lbl.bind("<Enter>", lambda e: lbl.config(bg=C["hover"]))
         lbl.bind("<Leave>", lambda e: lbl.config(bg=C["card2"]))
         return lbl
+
+    def _on_close(self):
+        if self.busy and not messagebox.askyesno(
+                APP_NAME, T("Backpack is still working. If you close it now, the backup or restore in progress "
+                            "won't finish.\n\nClose anyway?"), parent=self, icon="warning"):
+            return
+        self.destroy()
 
     def set_pref(self, key, value):
         if self.busy:
@@ -2694,7 +2901,7 @@ class App(tk.Tk):
         self.restore_filter.trace_add("write", lambda *a: self._fill_backups())
 
         wrap, self.backups_tree = make_tree(c, [
-            ("game", "Name", 300, True, "w"), ("kind", "Type", 70, False, "w"), ("date", "Created", 160, False, "w"),
+            ("game", "Name", 300, True, "w"), ("kind", "Type", 105, False, "w"), ("date", "Created", 160, False, "w"),
             ("files", "Files", 70, False, "e"), ("size", "Size", 90, False, "e"),
         ], height=9, selectmode="browse")
         wrap.pack(fill="both", expand=True, pady=10)
@@ -2734,7 +2941,7 @@ class App(tk.Tk):
             if flt and flt not in b["game"].lower():
                 continue
             t.insert("", "end", iid=b["path"], tags=("odd",) if n % 2 else (), values=(
-                b["game"], T("App") if b.get("kind") == "app" else T("Game"),
+                b["game"], {"app": T("App"), "incomplete": T("Unfinished")}.get(b.get("kind"), T("Game")),
                 datetime.datetime.fromtimestamp(b["mtime"]).strftime("%Y-%m-%d  %H:%M"),
                 "" if b["files"] is None else f"{b['files']:,}", human_size(b["size"])))
             n += 1
@@ -2755,37 +2962,51 @@ class App(tk.Tk):
         p = self._sel_backup()
         if not p:
             return
-        try:
-            meta = read_backup_meta(p)
-            bases = [r["base"] for r in meta.get("paths", [])]
-            txt = T("Restores to:") + "\n" + "\n".join("  •  " + b for b in bases[:6])
-            if len(bases) > 6:
-                txt += "\n  " + T("… and {n} more", n=len(bases) - 6)
-            for reg in meta.get("registry", []):
-                txt += "\n  •  " + T("Registry: {key}", key=reg['key'])
-            self.restore_info.config(text=txt)
-        except Exception as e:
-            self.restore_info.config(text=str(e))
+        self.restore_info.config(text="…")
+
+        def worker():
+            try:
+                meta = read_backup_meta(p, salvage=False)
+                bases = [r["base"] for r in meta.get("paths", [])]
+                txt = T("Restores to:") + "\n" + "\n".join("  •  " + b for b in bases[:6])
+                if len(bases) > 6:
+                    txt += "\n  " + T("… and {n} more", n=len(bases) - 6)
+                for reg in meta.get("registry", []):
+                    txt += "\n  •  " + T("Registry: {key}", key=reg['key'])
+            except IncompleteBackup:
+                txt = T("This backup was never finished. Click Restore to recover the files it contains.")
+            except Exception as e:
+                txt = str(e)
+
+            def show():
+                if self._sel_backup() == p:
+                    self.restore_info.config(text=txt)
+            self.after(0, show)
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def browse_zip(self):
-        f = filedialog.askopenfilename(parent=self, filetypes=[(T("Backups"), "*.7z *.zip"), ("7z", "*.7z"), ("ZIP", "*.zip")],
+        f = filedialog.askopenfilename(parent=self, filetypes=[(T("Backups"), "*.7z *.zip *.partial"), ("7z", "*.7z"),
+                                                               ("ZIP", "*.zip")],
                                        initialdir=self.backup_dir.get())
         if not f:
             return
         try:
-            meta = read_backup_meta(f)
+            meta = read_backup_meta(f, salvage=False)
+        except IncompleteBackup:
+            meta = {"game": os.path.basename(os.path.dirname(f)), "kind": "incomplete"}
         except Exception as e:
             messagebox.showerror(APP_NAME, str(e), parent=self)
             return
         st = os.stat(f)
         self.extra_zip = {"path": os.path.normpath(f), "game": meta.get("game", "?"), "size": st.st_size,
-                          "mtime": st.st_mtime, "files": meta.get("files")}
+                          "mtime": st.st_mtime, "files": meta.get("files"), "kind": meta.get("kind", "game")}
         self._fill_backups()
         if self.backups_tree.exists(self.extra_zip["path"]):
             self.backups_tree.selection_set(self.extra_zip["path"])
             self.backups_tree.see(self.extra_zip["path"])
 
-    def restore_selected(self):
+    def restore_selected(self, dest_map=None):
         zp = self._sel_backup()
         if not zp:
             self.status("Select a backup first.", "warn")
@@ -2799,6 +3020,14 @@ class App(tk.Tk):
                 return
             msg = T("Restore {n} file(s) for {name}?", n=f"{len(items):,}", name=game) if items \
                 else T("Restore {name}?", name=game)
+            if meta.get("incomplete"):
+                msg += "\n\n" + T("This backup was never finished (Backpack was closed, or the PC slept or ran out of "
+                                   "space while it was being made). Everything it got to is recovered; files after "
+                                   "the point where it stopped are missing.")
+                app_def = next((a for a in APP_CATALOG if a["name"] == game or safe_name(a["name"]) == game), None)
+                if app_def and app_def.get("registry") and not meta.get("registry"):
+                    msg += "\n\n" + T("Its registry settings weren't saved, so the app may ask you to sign in "
+                                       "or set some options again.")
             if meta.get("registry"):
                 msg += "\n\n" + T("Its registry settings are restored too.")
             app = next((a for a in APP_CATALOG if a["name"] == game), None)
@@ -2835,7 +3064,42 @@ class App(tk.Tk):
 
             self.run_async(T("Restoring {name}…", name=game), work, done)
 
-        self.run_async("Checking backup…", lambda: plan_restore(zp), ok)
+        def plan():
+            if not _is_7z(zp) and _zip_broken(zp):
+                self.log(f"Reading unfinished backup: {zp}")
+                salvage_zip(zp, self.progress_cb(T("Reading the unfinished backup…")))
+            return plan_restore(zp, dest_map)
+
+        def err(e):
+            if isinstance(e, NeedDestinations):
+                self._ask_destinations(e)
+            else:
+                messagebox.showerror(APP_NAME, describe_net_error(e), parent=self)
+
+        self.run_async("Checking backup…", plan, ok, err)
+
+    def _ask_destinations(self, need):
+        """An unfinished old backup doesn't record its folders: suggest them, or let the user pick."""
+        guess = guess_destinations(need.name, need.groups)
+        if guess:
+            where = "\n".join("  •  " + guess[g]["path"] for g in need.groups)
+            ans = messagebox.askyesnocancel(
+                APP_NAME, T("This backup of {name} was never finished, so it doesn't say where its files go.\n\n"
+                            "Restore them into:\n{where}\n\nChoose No to pick the folder yourself.",
+                            name=need.name, where=where), parent=self)
+            if ans is None:
+                return
+            if ans:
+                self.restore_selected(guess)
+                return
+        dest = {}
+        for g in need.groups:
+            d = filedialog.askdirectory(parent=self, title=T("Restore part {n} of {name} into which folder?",
+                                                              n=g + 1, name=need.name))
+            if not d:
+                return
+            dest[g] = {"path": os.path.normpath(d), "exclude": []}
+        self.restore_selected(dest)
 
     # ------------------------------------------------------------- apps page
     def _build_apps_page(self):
@@ -3448,6 +3712,19 @@ AR.update({
         "لا توجد نسخ احتياطية هنا بعد. أنشئ واحدة من صفحة الألعاب أو التطبيقات، أو استخدم «اختيار نسخة…».",
     "New backups will be saved as {fmt}.": "ستُحفظ النسخ الجديدة بصيغة {fmt}.",
     "File type": "نوع الملف",
+    "Unfinished": "غير مكتملة",
+    "This backup was never finished. Click Restore to recover the files it contains.":
+        "هذه النسخة لم تكتمل. اضغط «استعادة» لاسترجاع الملفات الموجودة فيها.", "Reading the unfinished backup…": "جارٍ قراءة النسخة غير المكتملة…",
+    "This backup was never finished (Backpack was closed, or the PC slept or ran out of space while it was being made). Everything it got to is recovered; files after the point where it stopped are missing.":
+        "هذه النسخة لم تكتمل (أُغلق Backpack، أو دخل الجهاز في وضع السكون أو امتلأت المساحة أثناء إنشائها). "
+        "سيتم استعادة كل ما تم حفظه، أما الملفات بعد نقطة التوقف فهي غير موجودة.",
+    "Its registry settings weren't saved, so the app may ask you to sign in or set some options again.":
+        "لم تُحفظ إعدادات السجل، لذلك قد يطلب التطبيق تسجيل الدخول أو ضبط بعض الخيارات مجددًا.",
+    "This backup of {name} was never finished, so it doesn't say where its files go.\n\nRestore them into:\n{where}\n\nChoose No to pick the folder yourself.":
+        "هذه النسخة من {name} لم تكتمل، لذلك لا تحدد أين تُعاد ملفاتها.\n\nاستعادتها إلى:\n{where}\n\nاختر «لا» لتحديد المجلد بنفسك.",
+    "Restore part {n} of {name} into which folder?": "إلى أي مجلد تُستعاد الجزئية {n} من {name}؟",
+    "Backpack is still working. If you close it now, the backup or restore in progress won't finish.\n\nClose anyway?":
+        "Backpack ما زال يعمل. إذا أغلقته الآن فلن تكتمل عملية النسخ أو الاستعادة الجارية.\n\nهل تريد الإغلاق على أي حال؟",
     "7z makes much smaller backups. ZIP opens on any PC without extra apps.":
         "7z أصغر حجمًا بكثير، وZIP يُفتح على أي جهاز.",
     "7z support isn't available in this copy, so backups are saved as ZIP.":
